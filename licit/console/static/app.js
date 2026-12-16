@@ -3,7 +3,7 @@
   // Mock mode (sample data, no network) only on this computer, never on a real console.
   var LOOPBACK = ['127.0.0.1', 'localhost', '[::1]'].indexOf(location.hostname) >= 0;
   var MOCK = LOOPBACK && new URLSearchParams(location.search).get('mock') === '1';
-  var S = { me: null, csrf: null, pending: { '/claim': null, '/join': null }, panelOpen: false };
+  var S = { me: null, csrf: null, pending: { '/claim': null, '/join': null }, flash: null };
   var uid = 0;
 
   // ---------- small DOM helpers (text only, never innerHTML) ----------
@@ -299,26 +299,24 @@
   // ----- Tools -----
   function tabTools(body) {
     api('GET', '/api/tools').then(function (d) {
-      var head = el('div', { class: 'row card' }, el('h3', { text: 'Your tools' }));
-      var open = el('button', { type: 'button', class: 'primary', text: 'Connect a tool' });
-      head.appendChild(open);
-      var panel = el('div', {});
-      open.addEventListener('click', function () { S.panelOpen = !S.panelOpen; panel.hidden = !S.panelOpen; if (S.panelOpen) panel.scrollIntoView({ block: 'nearest' }); });
-      panel.hidden = !S.panelOpen;
-      panel.appendChild(connectPanel());
-      body.replaceChildren(head, panel);
-      if (!d.tools.length) body.appendChild(el('p', { class: 'muted', text: 'No tools yet. Connect one to get started.' }));
+      var flash = S.flash; S.flash = null;
+      body.replaceChildren(el('h2', { class: 'first', text: 'Your tools' }));
+      if (flash) body.appendChild(el('p', { class: 'msg ok', role: 'status', text: flash }));
+      if (!d.tools.length) body.appendChild(el('p', { class: 'muted', text: 'No tools yet. Add one below to get started.' }));
       d.tools.forEach(function (t) { body.appendChild(toolCard(t)); });
+      body.appendChild(el('h2', { text: 'Add a tool' }));
+      body.appendChild(directoryBox());
     }).catch(function (e) { loadError(body, e); });
   }
   function toolCard(t) {
     var err = msgBox();
+    var isMcp = t.source === 'mcp';
     var tags = el('div', { class: 'tags' },
       tag(t.kind === 'mcp' ? 'Other tool' : t.connector),
       tag(t.scope === 'shared' ? 'Shared' : 'Private'),
-      tag(t.key_set ? 'Key set' : 'No key', t.key_set ? 'ok' : 'bad'),
+      isMcp ? null : tag(t.key_set ? 'Key set' : 'No key', t.key_set ? 'ok' : 'bad'),
       tag(t.commands + (t.commands === 1 ? ' command' : ' commands')),
-      t.held > 0 ? tag(t.held + ' held', 'warn') : null);
+      (!isMcp && t.held > 0) ? tag(t.held + ' held', 'warn') : null);
     var actions = el('div', {});
     var keyArea = el('div', {});
     if (t.kind === 'connector' && !t.key_set) {
@@ -338,7 +336,22 @@
     });
     actions.appendChild(del);
     var agentName = (t.id && t.id !== t.name) ? el('p', { class: 'small muted', text: 'Your agents call it ' + t.id + '.' }) : null;
-    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: t.name }), actions), tags, agentName, keyArea, err);
+    var allowArea = null;
+    if (isMcp) {
+      var all = t.allow === 'all';
+      var btn = el('button', { type: 'button', class: 'small', text: all ? 'Read-only again' : 'Allow all' });
+      var line;
+      if (all) line = 'All commands allowed';
+      else if (t.held > 0) line = t.held + ' more ' + (t.held === 1 ? 'is' : 'are') + ' switched off because ' + (t.held === 1 ? 'it' : 'they') + ' can change things';
+      else line = null;
+      btn.addEventListener('click', function () {
+        if (!all && !window.confirm('Agents will be able to use every command of this tool, including ones that change things.')) return;
+        clear(err); busy(btn, true);
+        api('POST', '/api/tools/' + enc(t.id || t.name) + '/allow', { allow: all ? 'read' : 'all' }).then(reload, function (e) { fail(err, e); busy(btn, false); });
+      });
+      if (line || all) allowArea = el('div', { class: 'row allowrow' }, el('span', { class: 'small', text: line }), btn);
+    }
+    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: t.name }), actions), tags, allowArea, agentName, keyArea, err);
   }
   function keyForm(name, err) {
     var key = field('Key', { type: 'password', autocomplete: 'off', required: true });
@@ -353,65 +366,250 @@
     });
     return form;
   }
-  function connectPanel() {
-    var wrap = el('div', { class: 'card' }, el('h3', { text: 'Connect a tool' }));
+  // ----- Add a tool: search box, results, set-up forms -----
+  var KIND_TAG = { builtin: 'Built in', remote: 'MCP server', local: 'Runs on your computer' };
+  function cleanName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+  function selectField(label, options) {
+    var id = 'f' + (++uid);
+    var sel = el('select', { id: id });
+    options.forEach(function (o) { sel.appendChild(el('option', { value: o[0], text: o[1] })); });
+    return { wrap: el('div', {}, el('label', { for: id, text: label }), sel), input: sel };
+  }
+  function scopeField() {
+    var opts = [['shared', 'Shared with everyone'], ['private', 'Private to me']];
+    if (S.me && S.me.role === 'member') opts = [['private', 'Private to me']];
+    return selectField('Who can use it?', opts);
+  }
+
+  function directoryBox() {
+    var box = el('div', { class: 'card' });
+    var q = el('input', { type: 'search', id: 'dirq', autocomplete: 'off', placeholder: 'Search, for example: elevenlabs, notion, stripe' });
+    var searchForm = el('form', { role: 'search' }, el('label', { for: 'dirq', text: 'Search tools' }), q);
+    var status = el('p', { class: 'small muted', role: 'status' });
+    var list = el('div', { class: 'dir' });
+    var more = el('button', { type: 'button', text: 'Show more', hidden: true });
+    var regErr = el('p', { class: 'msg err', hidden: true, text: 'The public directory could not be reached. You can still add a server by its address.' });
+    var seq = 0, cursor = null, timer = null, openSlot = null, shownQ = null;
+
+    function closeOpen() { if (openSlot) { openSlot.replaceChildren(); openSlot = null; } }
+    function row(item) {
+      var slot = el('div', { class: 'slot' });
+      var kindTag = tag(KIND_TAG[item.kind] || 'MCP server');
+      var head = el('div', { class: 'dirhead' }, el('strong', { text: item.title }), kindTag, item.official ? tag('Official', 'ok') : null);
+      var main = el('div', { class: 'dirmain' }, head, el('p', { class: 'desc small muted', text: item.description || '' }),
+        item.host ? el('p', { class: 'small muted', text: item.official ? item.host : item.host + ' \u00b7 run by a third party, not the vendor: a key you give it goes to them' }) : null);
+      var r = el('div', { class: 'dirrow' });
+      var top = el('div', { class: 'dirtop' }, main);
+      if (item.kind === 'local') {
+        main.appendChild(el('p', { class: 'small', text: 'Not supported yet: it runs on a computer, not on a server.' }));
+      } else {
+        var add = el('button', { type: 'button', class: 'small', text: 'Add', 'aria-label': 'Add ' + item.title });
+        add.addEventListener('click', function () {
+          if (openSlot === slot) { closeOpen(); return; }
+          closeOpen(); openSlot = slot;
+          var f = item.kind === 'builtin' ? builtinForm(item, closeOpen) : mcpForm(item, null, closeOpen);
+          slot.replaceChildren(f);
+          var first = f.querySelector('input, select'); if (first) first.focus();
+        });
+        top.appendChild(add);
+      }
+      r.appendChild(top); r.appendChild(slot);
+      return r;
+    }
+    function run(append) {
+      var my = ++seq;
+      var word = q.value.trim();
+      status.textContent = 'Searching…';
+      var url = '/api/directory?q=' + enc(word) + (append && cursor ? '&cursor=' + enc(cursor) : '');
+      busy(more, true);
+      api('GET', url).then(function (d) {
+        if (my !== seq) return;
+        if (!append) { closeOpen(); list.replaceChildren(); }
+        var items = d.items || [];
+        items.forEach(function (i) { list.appendChild(row(i)); });
+        cursor = d.next || null;
+        more.hidden = !cursor; busy(more, false);
+        regErr.hidden = !d.registry_error;
+        status.textContent = (!items.length && !append) ? 'No tools found. You can add a server by its address below.' : '';
+      }, function (e) {
+        if (my !== seq) return;
+        busy(more, false);
+        status.className = 'small msg err'; status.textContent = e.message;
+      });
+    }
+    q.addEventListener('input', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { status.className = 'small muted'; run(false); }, 300);
+    });
+    searchForm.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clearTimeout(timer); status.className = 'small muted'; run(false);
+    });
+    more.addEventListener('click', function () { run(true); });
+
+    var addrSlot = el('div', {});
+    var addrLink = el('button', { type: 'button', class: 'linkbtn', text: 'Add a server by its address', 'aria-expanded': 'false' });
+    addrLink.addEventListener('click', function () {
+      if (addrSlot.firstChild) { addrSlot.replaceChildren(); addrLink.setAttribute('aria-expanded', 'false'); return; }
+      var f = mcpForm({ kind: 'remote', url: null, headers: [], suggested_name: '' }, true, function () { addrSlot.replaceChildren(); addrLink.setAttribute('aria-expanded', 'false'); });
+      addrSlot.replaceChildren(f);
+      addrLink.setAttribute('aria-expanded', 'true');
+      f.querySelector('input').focus();
+    });
+
+    box.appendChild(searchForm); box.appendChild(status); box.appendChild(list);
+    box.appendChild(el('p', {}, more)); box.appendChild(regErr);
+    box.appendChild(el('p', { class: 'small muted', text: 'Directory: the public MCP Registry. Licit asks it from your own server.' }));
+    box.appendChild(el('p', { class: 'links' }, addrLink)); box.appendChild(addrSlot);
+    run(false);
+    return box;
+  }
+
+  // GitHub or Linear: the same fields and calls as before.
+  function builtinForm(item, onClose) {
+    var connector = String(item.id || '').replace(/^builtin:/, '');
     var err = msgBox();
-    var kind = el('select', { id: 'kindsel' },
-      el('option', { value: 'github', text: 'GitHub' }), el('option', { value: 'linear', text: 'Linear' }),
-      el('option', { value: 'other', text: 'Another tool by address' }));
-    var name = field('Name', { type: 'text', required: true, placeholder: 'for example: workgithub' }, '(lowercase letters and digits)');
-    var scope = el('select', { id: 'scopesel' }, el('option', { value: 'shared', text: 'Shared with everyone' }), el('option', { value: 'private', text: 'Private to me' }));
-    var ws = field('Workspace', { type: 'text' }, '(the GitHub owner, or your Linear workspace)');
+    var name = field('Name', { type: 'text', required: true, pattern: '[a-z0-9]+', value: cleanName(item.suggested_name || connector) }, '(lowercase letters and digits)');
+    var scope = scopeField();
+    var ws = field('Workspace', { type: 'text', required: true }, '(the GitHub owner, or your Linear workspace)');
     var repos = field('Repos or teams', { type: 'text', placeholder: 'for example: acme/app, acme/docs' }, '(separate with commas)');
     var key = field('Key', { type: 'password', autocomplete: 'off' }, '(stays in the safe; never shown again)');
-    var target = field('Vendor name or https address', { type: 'text', placeholder: 'for example: notion or https://mcp.example.com' });
-    var keyed = el('div', {}, ws.wrap, repos.wrap, key.wrap);
-    var other = el('div', { hidden: true }, target.wrap);
     var btn = el('button', { type: 'submit', class: 'primary', text: 'Connect' });
-    var link = el('p', { class: 'msg' });
-    function sync() {
-      var o = kind.value === 'other';
-      keyed.hidden = o; other.hidden = !o;
-      ws.input.required = !o; target.input.required = o;
-    }
-    kind.addEventListener('change', sync);
-    var form = el('form', {},
-      el('label', { for: 'kindsel', text: 'Which tool?' }), kind, name.wrap,
-      el('label', { for: 'scopesel', text: 'Who can use it?' }), scope,
-      keyed, other, el('p', {}, btn), err, link);
-    sync();
+    var cancel = el('button', { type: 'button', text: 'Cancel' });
+    cancel.addEventListener('click', onClose);
+    var form = el('form', { class: 'setup' }, name.wrap, scope.wrap, ws.wrap, repos.wrap, key.wrap, el('p', {}, btn, ' ', cancel), err);
     form.addEventListener('submit', function (ev) {
-      ev.preventDefault(); clear(err); link.replaceChildren(); link.className = 'msg'; busy(btn, true);
+      ev.preventDefault(); clear(err); busy(btn, true);
       var nm = name.input.value.trim();
-      if (kind.value === 'other') {
-        api('POST', '/api/tools/connect', { target: target.input.value.trim(), name: nm, scope: scope.value }).then(function (r) {
+      var list = repos.input.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      var secret = key.input.value;
+      key.input.value = '';
+      api('POST', '/api/tools', { connector: connector, name: nm, scope: scope.input.value, workspace: ws.input.value.trim(), resources: list }).then(function (made) {
+        if (!secret) return null;
+        return api('POST', '/api/tools/' + enc((made && made.id) || nm) + '/key', { value: secret }).then(null, function () {
+          throw ApiError(0, 'key', 'The tool was added, but its key was not saved. Use Add key on its card.');
+        });
+      }).then(function () { secret = null; reload(); },
+        function (e) { secret = null; fail(err, e); busy(btn, false); if (e.code === 'key') setTimeout(reload, 2500); });
+    });
+    return form;
+  }
+
+  // An MCP server. withAddress: ask for the https address first.
+  function mcpForm(item, withAddress, onClose) {
+    var err = msgBox();
+    var link = el('p', { class: 'msg', role: 'status' });
+    var addr = withAddress ? field('Server address', { type: 'text', required: true, placeholder: 'https://mcp.example.com', autocomplete: 'off', inputmode: 'url' }, '(starts with https://)') : null;
+    var name = field('Name', { type: 'text', required: true, pattern: '[a-z0-9]+', value: cleanName(item.suggested_name) }, '(lowercase letters and digits)');
+    var scope = scopeField();
+    var headers = item.headers || [];
+    var hfields = [];
+    var authBox = el('div', {});
+    var modeRadios = [];
+    var keyName, keyVal, cid, csec, keyPanel, ownPanel;
+    var modeGroup = null;
+
+    if (headers.length) {
+      var fs = el('fieldset', {}, el('legend', { text: 'How do you sign in to it?' }));
+      headers.forEach(function (h) {
+        var f = field(h.description || h.name, { type: h.secret ? 'password' : 'text', required: !!h.required, autocomplete: 'off' });
+        hfields.push({ h: h, f: f }); fs.appendChild(f.wrap);
+      });
+      authBox.appendChild(fs);
+    } else {
+      var groupName = 'auth' + (++uid);
+      modeGroup = groupName;
+      var modes = [['oauth', 'Sign in on its own page'], ['key', 'It needs a key'], ['none', 'No sign-in'], ['own', 'Use my own OAuth app']];
+      var choice = el('div', { class: 'stack' });
+      modes.forEach(function (m, i) {
+        var id = 'f' + (++uid);
+        var r = el('input', { type: 'radio', name: groupName, value: m[0], id: id, checked: i === 0 });
+        modeRadios.push(r);
+        choice.appendChild(el('label', { for: id }, r, m[1]));
+      });
+      keyName = field('Header name', { type: 'text', value: 'Authorization', autocomplete: 'off' });
+      keyVal = field('Value', { type: 'password', autocomplete: 'off' }, 'For most servers the value is: Bearer, a space, then your key');
+      keyPanel = el('div', { class: 'sub', hidden: true }, keyName.wrap, keyVal.wrap);
+      cid = field('Client id', { type: 'text', autocomplete: 'off' });
+      csec = field('Client secret', { type: 'password', autocomplete: 'off' });
+      var redirect = el('pre', { class: 'cmd', text: 'Loading…' });
+      var redirectText = '';
+      api('GET', '/api/install').then(function (inst) {
+        redirectText = inst.oauth_redirect_uri || '';
+        redirect.textContent = redirectText || 'Not available.';
+      }, function () { redirect.textContent = 'Not available.'; });
+      ownPanel = el('div', { class: 'sub', hidden: true },
+        el('p', { class: 'small', text: 'Create an OAuth app at the service yourself and give it this redirect address. Licit never shares an app with anyone else.' }),
+        el('div', { class: 'step' }, el('div', { class: 'row' }, redirect, copyBtn(function () { return redirectText; }))),
+        cid.wrap, csec.wrap);
+      var syncMode = function () {
+        var v = currentMode();
+        keyPanel.hidden = v !== 'key'; ownPanel.hidden = v !== 'own';
+        keyName.input.required = v === 'key'; keyVal.input.required = v === 'key';
+        cid.input.required = v === 'own'; csec.input.required = v === 'own';
+      };
+      modeRadios.forEach(function (r) { r.addEventListener('change', syncMode); });
+      authBox.appendChild(el('fieldset', {}, el('legend', { text: 'How do you sign in to it?' }), choice, keyPanel, ownPanel));
+    }
+    function currentMode() {
+      for (var i = 0; i < modeRadios.length; i++) if (modeRadios[i].checked) return modeRadios[i].value;
+      return 'oauth';
+    }
+
+    var allowId = 'f' + (++uid);
+    var allowBox = el('input', { type: 'checkbox', id: allowId });
+    var allowRow = el('div', { class: 'choice' }, el('label', { for: allowId }, allowBox, 'Let agents use every command, including ones that change things'));
+    var btn = el('button', { type: 'submit', class: 'primary', text: 'Connect' });
+    var cancel = el('button', { type: 'button', text: 'Cancel' });
+    cancel.addEventListener('click', onClose);
+    var form = el('form', { class: 'setup' }, addr ? addr.wrap : null, name.wrap, scope.wrap, authBox, allowRow, el('p', {}, btn, ' ', cancel), err, link);
+
+    function clearSecrets() {
+      hfields.forEach(function (x) { x.f.input.value = ''; });
+      if (keyVal) keyVal.input.value = '';
+      if (csec) csec.input.value = '';
+    }
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); link.replaceChildren(); link.className = 'msg';
+      var auth;
+      if (headers.length) {
+        var hv = {};
+        hfields.forEach(function (x) { var v = x.f.input.value; if (v !== '') hv[x.h.name] = v; });
+        auth = { type: 'headers', headers: hv };
+      } else {
+        var m = currentMode();
+        if (m === 'key') { var hh = {}; hh[keyName.input.value.trim() || 'Authorization'] = keyVal.input.value; auth = { type: 'headers', headers: hh }; }
+        else if (m === 'none') auth = { type: 'none' };
+        else if (m === 'own') auth = { type: 'oauth', client_id: cid.input.value.trim(), client_secret: csec.input.value };
+        else auth = { type: 'oauth' };
+      }
+      var target = withAddress ? addr.input.value.trim() : item.url;
+      var payload = { target: target, name: name.input.value.trim(), scope: scope.input.value, allow: allowBox.checked ? 'all' : 'read', auth: auth };
+      busy(btn, true);
+      var req = api('POST', '/api/tools/connect', payload);
+      payload = null; auth = null;
+      clearSecrets();
+      req.then(function (r) {
+        if (r && r.authorize_url !== undefined) {
           var u = r.authorize_url;
-          if (typeof u !== 'string' || u.indexOf('https://') !== 0) throw ApiError(0, 'bad', 'The vendor page address was not valid.');
+          if (typeof u !== 'string' || u.indexOf('https://') !== 0) throw ApiError(0, 'bad', 'The sign-in page address was not valid.');
           window.open(u, '_blank', 'noopener');
-          note(link, 'Finish connecting on the vendor page that just opened. ');
+          note(link, 'Finish signing in on the page that just opened. ');
           link.appendChild(el('a', { href: u, target: '_blank', rel: 'noopener', text: 'Open it again' }));
           link.appendChild(document.createTextNode(' · '));
           var done = el('button', { type: 'button', class: 'small', text: 'I finished' });
           done.addEventListener('click', reload);
           link.appendChild(done);
-        }).catch(function (e) {
-          if (e.status === 409 || e.code === 'relay_unavailable') fail(err, { message: 'Connecting other servers is not switched on yet.' });
-          else fail(err, e);
-        }).then(function () { busy(btn, false); });
-        return;
-      }
-      var list = repos.input.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
-      var secret = key.input.value;
-      api('POST', '/api/tools', { connector: kind.value, name: nm, scope: scope.value, workspace: ws.input.value.trim(), resources: list }).then(function (made) {
-        if (!secret) return null;
-        return api('POST', '/api/tools/' + enc((made && made.id) || nm) + '/key', { value: secret }).then(null, function () {
-          throw ApiError(0, 'key', 'The tool was added, but its key was not saved. Use Add key on its card.');
-        });
-      }).then(function () { key.input.value = ''; secret = null; S.panelOpen = false; reload(); },
-        function (e) { key.input.value = ''; secret = null; fail(err, e); busy(btn, false); if (e.code === 'key') { S.panelOpen = false; setTimeout(reload, 2500); } });
+          return;
+        }
+        var n = r && typeof r.commands === 'number' ? r.commands : 0;
+        S.flash = 'Connected: ' + n + (n === 1 ? ' command' : ' commands') + (r && r.held > 0 ? ' (' + r.held + ' switched off)' : '');
+        onClose(); reload();
+      }).catch(function (e) {
+        if (e.status === 409 || e.code === 'relay_unavailable') fail(err, { message: 'Connecting other servers is not switched on.' });
+        else fail(err, e);
+      }).then(function () { busy(btn, false); });
     });
-    wrap.appendChild(form);
-    return wrap;
+    return form;
   }
 
   // ----- Agents -----
@@ -524,15 +722,24 @@
 
   // ---------- mock mode (?mock=1): in-memory sample data, no network ----------
   var M = null;
+  var MOCK_DIR = [
+    { id: 'builtin:github', title: 'GitHub', description: 'Issues, pull requests and repositories.', kind: 'builtin', url: null, headers: [], suggested_name: 'github' },
+    { id: 'builtin:linear', title: 'Linear', description: 'Issues and projects for your team.', kind: 'builtin', url: null, headers: [], suggested_name: 'linear' },
+    { id: 'reg:elevenlabs', title: 'ElevenLabs', description: 'Turn text into speech, clone voices and make sound effects. This line is long on purpose, to show that long descriptions are cut to one line.', kind: 'remote', url: 'https://mcp.elevenlabs.example.test/mcp', headers: [], suggested_name: 'elevenlabs' },
+    { id: 'reg:acme', title: 'Acme Analytics', description: 'Query your product numbers.', kind: 'remote', url: 'https://mcp.acme.example.test/mcp', headers: [{ name: 'X-Api-Key', description: 'Acme API key', required: true, secret: true }, { name: 'X-Region', description: 'Region (optional)', required: false, secret: false }], suggested_name: 'acme' },
+    { id: 'reg:localfs', title: 'Local Files', description: 'Read files on your own computer.', kind: 'local', url: null, headers: [], suggested_name: 'localfiles' },
+    { id: 'reg:opennotes', title: 'Open Notes', description: 'A small notes server with no sign-in.', kind: 'remote', url: 'https://notes.example.test/mcp', headers: [], suggested_name: 'opennotes' }
+  ];
   function mockApi(method, path, body) {
     if (!M) {
       var claimed = parseHash().path !== '/claim';
       var mockIn = new URLSearchParams(location.search).get('in') === '1';
       M = { claimed: claimed, signed: mockIn, orgSet: mockIn, mode: mockIn ? 'team' : null, orgName: mockIn ? 'Sample team' : null,
         tools: [
-          { name: 'workgithub', kind: 'connector', connector: 'github', scope: 'shared', owner: null, key_set: true, commands: 12, held: 2, granted: true },
-          { name: 'mylinear', id: 'mylinearx0a1b2c3d', kind: 'connector', connector: 'linear', scope: 'private', owner: 'p1', key_set: false, commands: 8, held: 0, granted: true },
-          { name: 'notion', kind: 'mcp', connector: 'notion', scope: 'shared', owner: null, key_set: true, commands: 20, held: 0, granted: true }],
+          { name: 'workgithub', kind: 'connector', connector: 'github', scope: 'shared', owner: null, key_set: true, commands: 12, held: 2, granted: true, allow: 'read', source: 'builtin' },
+          { name: 'mylinear', id: 'mylinearx0a1b2c3d', kind: 'connector', connector: 'linear', scope: 'private', owner: 'p1', key_set: false, commands: 8, held: 0, granted: true, allow: 'read', source: 'builtin' },
+          { name: 'notion', kind: 'mcp', connector: 'notion', scope: 'shared', owner: null, key_set: true, commands: 12, held: 5, granted: true, allow: 'read', source: 'mcp' },
+          { name: 'sounds', kind: 'mcp', connector: 'sounds', scope: 'private', owner: 'p1', key_set: true, commands: 17, held: 0, granted: true, allow: 'all', source: 'mcp' }],
         agents: [{ person: 'p1', name: 'laptop', state: 'active', created: '2026-12-15T09:00:00Z', last_seen: '2026-12-16T05:00:00Z' },
           { person: 'p1', name: 'old-box', state: 'stopped', created: '2026-12-10T09:00:00Z', last_seen: null }],
         pending: [{ label: 'ABCD-1234', created: '2026-12-16T06:00:00Z', expires: '2026-12-16T06:10:00Z' }],
@@ -565,11 +772,25 @@
     }
     if (path === '/api/tools' && method === 'GET') return ok({ tools: M.tools, available: [] });
     if (path === '/api/tools' && method === 'POST') {
-      M.tools.push({ name: body.name, id: body.name, kind: 'connector', connector: body.connector, scope: body.scope, owner: null, key_set: false, commands: 5, held: 0, granted: true }); return ok({ ok: true, name: body.name, id: body.name });
+      M.tools.push({ name: body.name, id: body.name, kind: 'connector', connector: body.connector, scope: body.scope, owner: null, key_set: false, commands: 5, held: 0, granted: true, allow: 'read', source: 'builtin' }); return ok({ ok: true, name: body.name, id: body.name });
     }
     if (path === '/api/tools/connect') {
       if (/^fail/.test(body.target)) return bad(409, 'relay_unavailable', 'x');
-      return ok({ authorize_url: 'https://vendor.example.test/authorize' });
+      if (body.auth && body.auth.type === 'oauth') return ok({ authorize_url: 'https://vendor.example.test/authorize' });
+      var all = body.allow === 'all';
+      M.tools.push({ name: body.name, id: body.name, kind: 'mcp', connector: body.name, scope: body.scope, owner: null, key_set: true, commands: 14, held: all ? 0 : 5, granted: true, allow: body.allow, source: 'mcp' });
+      return ok({ ok: true, commands: 14, held: all ? 0 : 5 });
+    }
+    if ((m = path.match(/^\/api\/tools\/([^/]+)\/allow$/))) {
+      M.tools.forEach(function (t) { if ((t.id || t.name) === decodeURIComponent(m[1])) { t.allow = body.allow; t.held = body.allow === 'all' ? 0 : 5; } });
+      return ok({ ok: true });
+    }
+    if (path.indexOf('/api/directory') === 0) {
+      var qs = new URLSearchParams(path.split('?')[1] || '');
+      var word = (qs.get('q') || '').toLowerCase(), cur = qs.get('cursor');
+      var all1 = MOCK_DIR.filter(function (i) { return !word || (i.title + ' ' + i.description).toLowerCase().indexOf(word) >= 0; });
+      var page = cur === 'p2' ? all1.slice(5) : all1.slice(0, 5);
+      return ok({ items: page, next: (cur !== 'p2' && all1.length > 5) ? 'p2' : null, source: 'mock', registry_error: word === 'offline' });
     }
     if ((m = path.match(/^\/api\/tools\/([^/]+)\/key$/))) {
       M.tools.forEach(function (t) { if ((t.id || t.name) === decodeURIComponent(m[1])) t.key_set = true; }); return ok({ ok: true });
@@ -591,6 +812,7 @@
     if (path === '/api/install') return ok({ origin: 'https://licit.example.test',
       install_command: 'npm i -g github:terraformworks/licit',
       login_command: 'licit login https://licit.example.test',
+      oauth_redirect_uri: 'https://licit.example.test/oauth/callback',
       mcp_add_command: 'claude mcp add licit -- licit mcp' });
     return bad(404, 'not_found', 'Not found.');
   }

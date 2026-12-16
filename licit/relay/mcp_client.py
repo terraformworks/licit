@@ -50,6 +50,48 @@ _PRINTABLE_HEADER_RE = re.compile(r"^[\x21-\x7e]+$")
 
 Resolver = Callable[[str, int], Sequence[str]]
 
+# Request headers a key-in-header server may ask for. These names are Licit's own
+# (or HTTP framing) and can never be set from a stored key.
+RESERVED_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "host", "content-type", "content-length", "transfer-encoding", "connection",
+        "accept", "accept-encoding", "te", "upgrade", "keep-alive", "expect", "trailer",
+        "proxy-authorization", "proxy-connection", "cookie",
+        "mcp-protocol-version", "mcp-method", "mcp-name", "mcp-session-id",
+    }
+)
+_KEY_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+MAX_KEY_HEADERS = 8
+MAX_KEY_HEADER_VALUE = 8192
+
+
+def check_key_headers(headers: Any) -> dict[str, str]:
+    """Validate `{name: value}` for a key-in-header server. Raises `ValueError` (no values in text).
+
+    Names: 1-64 letters, digits, `-` or `_`, not one of `RESERVED_HEADER_NAMES`, unique
+    ignoring case. Values: 1-8192 printable ASCII characters (spaces allowed inside).
+    """
+    if not isinstance(headers, Mapping) or not (1 <= len(headers) <= MAX_KEY_HEADERS):
+        raise ValueError("bad_headers")
+    out: dict[str, str] = {}
+    seen: set[str] = set()
+    for name, value in headers.items():
+        if not isinstance(name, str) or _KEY_HEADER_NAME_RE.fullmatch(name) is None:
+            raise ValueError("bad_header_name")
+        low = name.lower()
+        if low in RESERVED_HEADER_NAMES or low.startswith("mcp-") or low in seen:
+            raise ValueError("bad_header_name")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > MAX_KEY_HEADER_VALUE
+            or any(not (0x20 <= ord(c) <= 0x7E) for c in value)
+        ):
+            raise ValueError("bad_header_value")
+        seen.add(low)
+        out[name] = value.strip()
+    return out
+
 
 class McpError(Exception):
     """Sanitized remote MCP failure. Carries no secret, header or raw payload."""
@@ -641,6 +683,7 @@ class McpClient:
         max_tools: int = DEFAULT_MAX_TOOLS,
         allow_loopback_http: bool = False,
         resolver: Resolver | None = None,
+        key_headers: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
@@ -652,9 +695,14 @@ class McpClient:
             raise ValueError("max_tools must be a positive integer")
         if credential is not None and not callable(credential):
             raise TypeError("credential must be callable or None")
+        if key_headers is not None and not callable(key_headers):
+            raise TypeError("key_headers must be callable or None")
+        if credential is not None and key_headers is not None:
+            raise ValueError("use a bearer credential or key headers, not both")
 
         self._url = canonical_resource_url(url, allow_loopback_http=allow_loopback_http)
         self._credential = credential
+        self._key_headers = key_headers
         self._timeout = float(timeout)
         self._max_response_bytes = max_response_bytes
         self._max_pages = max_pages
@@ -701,6 +749,13 @@ class McpClient:
             headers["Mcp-Name"] = encode_mcp_name_header(tool_name_header)
         if self._legacy_session_id is not None:
             headers["Mcp-Session-Id"] = self._legacy_session_id
+        if self._key_headers is not None:
+            try:
+                extra = check_key_headers(self._key_headers())
+            except ValueError:
+                raise McpError("missing_credential") from None
+            headers.update(extra)
+            del extra
 
         rpc_id: int | None = None
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}

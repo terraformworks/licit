@@ -86,6 +86,17 @@ CONTROL_ACTIONS: frozenset[str] = frozenset(
         "approve_change",
         "disconnect",
         "client_metadata",
+        "connect_direct",
+        "set_allow",
+    }
+)
+AUTH_KINDS = frozenset({"oauth", "headers", "none"})
+_RECORD_KEYS = frozenset(
+    {
+        "name", "slot", "owner", "workspace", "allowed_resources", "vendor",
+        "relist_failed", "tools",
+        # Added 16 Dec 2026 for owner-connected servers; all optional for older files.
+        "auth", "header_names", "allow", "owner_added", "client_id",
     }
 )
 
@@ -205,17 +216,25 @@ def _read_records_file(
     loaded: dict[str, RelayConnectionState] = {}
     seen_slots: set[str] = set()
     for entry in items:
-        if not isinstance(entry, dict) or set(entry) - {
-            "name",
-            "slot",
-            "owner",
-            "workspace",
-            "allowed_resources",
-            "vendor",
-            "relist_failed",
-            "tools",
-        }:
+        if not isinstance(entry, dict) or set(entry) - _RECORD_KEYS:
             raise ValueError("malformed connection record")
+        auth = entry.get("auth", "oauth")
+        header_names_raw = entry.get("header_names", [])
+        allow = entry.get("allow", "read")
+        owner_added = entry.get("owner_added", False)
+        client_id = entry.get("client_id")
+        if auth not in AUTH_KINDS or allow not in ("read", "all"):
+            raise ValueError("invalid persisted auth or allow")
+        if not isinstance(owner_added, bool):
+            raise ValueError("invalid persisted owner_added")
+        if client_id is not None and (not isinstance(client_id, str) or not client_id):
+            raise ValueError("invalid persisted client_id")
+        if not isinstance(header_names_raw, list) or not all(
+            isinstance(h, str) and h for h in header_names_raw
+        ):
+            raise ValueError("invalid persisted header_names")
+        if (auth == "headers") != bool(header_names_raw):
+            raise ValueError("header_names must match auth")
 
         name = entry.get("name")
         slot = entry.get("slot")
@@ -265,7 +284,8 @@ def _read_records_file(
             not isinstance(v_name, str)
             or not isinstance(v_domain, str)
             or not isinstance(v_url, str)
-            or v_listed is not True
+            or not isinstance(v_listed, bool)
+            or (v_listed is False and not owner_added)
         ):
             raise ValueError("invalid persisted vendor fields")
         norm_url = canonical_resource_url(v_url, allow_loopback_http=allow_loopback_http)
@@ -281,8 +301,8 @@ def _read_records_file(
             name=v_name,
             domain=v_domain,
             mcp_url=norm_url,
-            listed=True,
-            source="list",
+            listed=v_listed,
+            source="list" if v_listed else "url",
             scopes=v_scopes,
         )
         if not isinstance(tools_obj, list):
@@ -291,8 +311,10 @@ def _read_records_file(
         catalog = ConnectionCatalog.from_persisted(
             name,
             tools_obj,
-            listed=True,
+            listed=v_listed,
             relist_failed=relist_failed,
+            owner_added=owner_added,
+            allow=allow,
         )
         conn = Connection(
             name=name,
@@ -309,6 +331,9 @@ def _read_records_file(
             connection=conn,
             vendor=vendor,
             catalog=catalog,
+            auth=auth,
+            header_names=tuple(header_names_raw),
+            client_id=client_id,
         )
     return loaded
 
@@ -337,11 +362,17 @@ def _write_records_file_atomic(
                     "name": v.name,
                     "domain": v.domain,
                     "mcp_url": v.mcp_url,
-                    "listed": True,
+                    "listed": bool(v.listed),
                     "scopes": list(v.scopes) if v.scopes is not None else None,
                 },
                 "relist_failed": st.catalog.relist_failed,
                 "tools": st.catalog.to_persisted(),
+                # Non-secret description only: names of key headers, never their values.
+                "auth": st.auth,
+                "header_names": list(st.header_names),
+                "allow": st.catalog.allow,
+                "owner_added": st.catalog.owner_added,
+                "client_id": st.client_id,
             }
         )
 
@@ -381,11 +412,53 @@ def _write_records_file_atomic(
         raise
 
 
+def _own_client_from(raw: Any) -> Any:
+    """`params["client"]` -> `PreRegisteredClient`, None when absent, False when malformed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"client_id", "client_secret"}:
+        return False
+    cid = raw.get("client_id")
+    secret = raw.get("client_secret")
+    if not isinstance(cid, str) or not (1 <= len(cid) <= 512) or any(
+        not (0x21 <= ord(c) <= 0x7E) for c in cid
+    ):
+        return False
+    if secret is not None and (
+        not isinstance(secret, str)
+        or not (1 <= len(secret) <= 2048)
+        or any(not (0x21 <= ord(c) <= 0x7E) for c in secret)
+    ):
+        return False
+    from .oauth import PreRegisteredClient
+
+    return PreRegisteredClient(client_id=cid, client_credential=secret)
+
+
+def _connection_result(state: RelayConnectionState) -> dict[str, Any]:
+    """The non-secret reply for a connection: its operations and its held tools."""
+    return {
+        "name": state.connection.name,
+        "connector": "relay",
+        "owner": state.connection.owner,
+        "vendor": state.vendor.name,
+        "listed": state.vendor.listed,
+        "allow": state.catalog.allow,
+        "operations": [rec.mcp_schema() for rec in state.catalog.offered_records()],
+        "held": [{"tool": h.tool, "reason": h.reason} for h in state.catalog.held_tools()],
+    }
+
+
 @dataclass
 class RelayConnectionState:
     connection: Connection
     vendor: Vendor
     catalog: ConnectionCatalog
+    # How the relay signs in to this server: "oauth" (bearer from the safe slot),
+    # "headers" (a key in request headers, values only in the safe slot) or "none".
+    auth: str = "oauth"
+    header_names: tuple[str, ...] = ()
+    client_id: str | None = None
 
     def __repr__(self) -> str:
         return (
@@ -478,6 +551,7 @@ class RelayEngine(Engine, ControlEngine):
                 vendors_path=vendors_path,
                 extra_listed_vendors=extra_listed_vendors,
                 allow_loopback_http=self._allow_loopback_http,
+                resolver=self._resolver,
             )
 
     def __repr__(self) -> str:
@@ -522,6 +596,30 @@ class RelayEngine(Engine, ControlEngine):
         with self._lock:
             self._controller = controller
 
+    def key_headers_for(self, slot: str, mcp_url: str, *, owner: str | None) -> dict[str, str]:
+        """Read a key-in-header slot, bound to `mcp_url` and `owner`. Never logs values."""
+        if not valid_slot(slot):
+            raise Denied()
+        raw = self._safe.read(slot, owner=owner)
+        try:
+            doc = strict_json_loads(raw)
+        except ValueError:
+            raise Unavailable() from None
+        del raw
+        if not isinstance(doc, dict) or doc.get("kind") != "headers":
+            raise Unavailable()
+        stored = doc.get("resource")
+        if not isinstance(stored, str):
+            raise Unavailable()
+        want = canonical_resource_url(mcp_url, allow_loopback_http=self._allow_loopback_http)
+        have = canonical_resource_url(stored, allow_loopback_http=self._allow_loopback_http)
+        if want != have:
+            raise TokenBindingError()
+        headers = doc.get("headers")
+        if not isinstance(headers, dict):
+            raise Unavailable()
+        return headers
+
     def make_client(
         self,
         slot: str,
@@ -529,8 +627,40 @@ class RelayEngine(Engine, ControlEngine):
         *,
         owner: str | None = None,
         on_credential_read: Any = None,
+        auth: str = "oauth",
+        key_headers: Mapping[str, str] | None = None,
     ) -> McpClient:
-        """Build a remote `McpClient` bound strictly to `(slot, mcp_url, owner)`."""
+        """Build a remote `McpClient` bound strictly to `(slot, mcp_url, owner)`.
+
+        `auth="headers"` reads the key headers from the slot at send time, or uses
+        `key_headers` (held in memory only while a new connection is checked).
+        `auth="none"` sends no credential.
+        """
+        if auth not in AUTH_KINDS:
+            raise ValueError("unknown auth kind")
+        if auth != "oauth":
+            provider: Any = None
+            if auth == "headers":
+                if key_headers is not None:
+                    fixed = dict(key_headers)
+
+                    def provider() -> Mapping[str, str]:
+                        return fixed
+                else:
+
+                    def provider() -> Mapping[str, str]:
+                        return self.key_headers_for(slot, mcp_url, owner=owner)
+
+            return McpClient(
+                mcp_url,
+                key_headers=provider,
+                timeout=self._timeout,
+                max_response_bytes=self._max_response_bytes,
+                max_pages=self._max_pages,
+                max_tools=self._max_tools,
+                allow_loopback_http=self._allow_loopback_http,
+                resolver=self._resolver,
+            )
 
         def _cred() -> str:
             val = self._oauth.credential_for_url(slot, mcp_url, owner=owner)
@@ -609,8 +739,11 @@ class RelayEngine(Engine, ControlEngine):
         action: Any,
         *,
         owner: str | None = None,
+        auth: str = "oauth",
     ) -> Any:
         """Run `action(client)`, coordinating per-slot single-flight refresh (M8)."""
+        if auth != "oauth":
+            return action(self.make_client(slot, mcp_url, owner=owner, auth=auth))
         refreshed = self._oauth.refresh_if_expired(
             slot,
             expected_resource=mcp_url,
@@ -649,6 +782,7 @@ class RelayEngine(Engine, ControlEngine):
                 state.vendor.mcp_url,
                 lambda client: client.list_tools(),
                 owner=state.connection.owner,
+                auth=state.auth,
             )
             with self._lock:
                 current = self._connections.get(name)
@@ -666,6 +800,20 @@ class RelayEngine(Engine, ControlEngine):
                     current.catalog.mark_relist_failed()
                     self._persist_locked()
             raise
+
+    def set_allow(self, name: str, allow: str) -> RelayConnectionState:
+        with self._lock:
+            state = self._connections.get(name)
+            if state is None:
+                raise KeyError("unknown connection")
+            before = state.catalog.allow
+            state.catalog.set_allow(allow)
+            try:
+                self._persist_locked()
+            except Exception:
+                state.catalog.set_allow(before)
+                raise
+            return state
 
     def approve_tool_change(self, name: str, tool: str) -> RelayToolRecord:
         with self._lock:
@@ -705,6 +853,8 @@ class RelayEngine(Engine, ControlEngine):
                     "held": held,
                     "vendor": state.vendor.name,
                     "listed": state.vendor.listed,
+                    "allow": state.catalog.allow,
+                    "auth": state.auth,
                 }
             )
         return {"connections": connections_out}
@@ -768,7 +918,17 @@ class RelayEngine(Engine, ControlEngine):
                     "name",
                     "private",
                     "admin",
+                    "any_url",
+                    "allow",
+                    "client",
                 }:
+                    return BrokerReply.invalid()
+                any_url = params.get("any_url", False)
+                allow = params.get("allow", "read")
+                if not isinstance(any_url, bool) or allow not in ("read", "all"):
+                    return BrokerReply.invalid()
+                own_client = _own_client_from(params.get("client"))
+                if own_client is False:
                     return BrokerReply.invalid()
                 provided_targets = [
                     params[k]
@@ -801,6 +961,9 @@ class RelayEngine(Engine, ControlEngine):
                         name=name,
                         private=private,
                         admin=is_admin,
+                        any_url=any_url,
+                        allow=allow,
+                        own_client=own_client,
                     )
                 except Denied:
                     return BrokerReply.denied()
@@ -814,6 +977,8 @@ class RelayEngine(Engine, ControlEngine):
                     return BrokerReply.unavailable()
                 except (McpError, Unavailable):
                     return BrokerReply.unavailable()
+                finally:
+                    own_client = None
                 return BrokerReply(
                     ok=True,
                     result={
@@ -826,6 +991,86 @@ class RelayEngine(Engine, ControlEngine):
                         "listed": start.vendor.listed,
                     },
                 )
+
+            if action == "connect_direct":
+                if set(params) - {"target", "name", "private", "admin", "allow", "auth"}:
+                    return BrokerReply.invalid()
+                target = params.get("target")
+                name = params.get("name")
+                private = params.get("private", False)
+                admin_val = params.get("admin", False)
+                allow = params.get("allow", "read")
+                auth_obj = params.get("auth")
+                if (
+                    not isinstance(target, str)
+                    or not target.strip()
+                    or not valid_connection_name(name)
+                    or not isinstance(private, bool)
+                    or not isinstance(admin_val, bool)
+                    or allow not in ("read", "all")
+                    or not isinstance(auth_obj, dict)
+                ):
+                    return BrokerReply.invalid()
+                kind = auth_obj.get("type")
+                if kind == "headers":
+                    if set(auth_obj) != {"type", "headers"}:
+                        return BrokerReply.invalid()
+                    headers = auth_obj.get("headers")
+                elif kind == "none":
+                    if set(auth_obj) != {"type"}:
+                        return BrokerReply.invalid()
+                    headers = None
+                else:
+                    return BrokerReply.invalid()
+                if not private and not admin_val:
+                    return BrokerReply.denied()
+                try:
+                    conn_state = controller.connect_direct(
+                        person,
+                        target,
+                        name=name,
+                        private=private,
+                        admin=admin_val,
+                        auth=kind,
+                        headers=headers,
+                        allow=allow,
+                    )
+                except Denied:
+                    return BrokerReply.denied()
+                except (VendorNotFoundError, AddressError, ValueError, TypeError):
+                    return BrokerReply.invalid()
+                except (ConnectError, AuthRequiredError):
+                    return BrokerReply.denied()
+                except (McpError, OAuthError, Unavailable):
+                    return BrokerReply.unavailable()
+                finally:
+                    headers = None
+                    auth_obj = None
+                return BrokerReply(ok=True, result=_connection_result(conn_state))
+
+            if action == "set_allow":
+                if set(params) - {"name", "allow", "admin"}:
+                    return BrokerReply.invalid()
+                name = params.get("name")
+                allow = params.get("allow")
+                if "admin" in params and not isinstance(params["admin"], bool):
+                    return BrokerReply.invalid()
+                if not valid_connection_name(name) or allow not in ("read", "all"):
+                    return BrokerReply.invalid()
+                assert isinstance(name, str)
+                conn_state = self.get_connection(name)
+                if conn_state is None:
+                    return BrokerReply.denied()
+                if conn_state.connection.owner is not None:
+                    if person != conn_state.connection.owner:
+                        return BrokerReply.denied()
+                elif params.get("admin") is not True:
+                    return BrokerReply.denied()
+                try:
+                    conn_state = controller.set_allow(name, allow)
+                except KeyError:
+                    return BrokerReply.denied()
+                return BrokerReply(ok=True, result=_connection_result(conn_state))
 
             if action == "finish_connect":
                 if set(params) - {"state", "code", "iss"}:
@@ -866,24 +1111,7 @@ class RelayEngine(Engine, ControlEngine):
                     return BrokerReply.invalid()
                 except (McpError, Unavailable):
                     return BrokerReply.unavailable()
-                return BrokerReply(
-                    ok=True,
-                    result={
-                        "name": conn_state.connection.name,
-                        "connector": "relay",
-                        "owner": conn_state.connection.owner,
-                        "vendor": conn_state.vendor.name,
-                        "listed": conn_state.vendor.listed,
-                        "operations": [
-                            rec.mcp_schema()
-                            for rec in conn_state.catalog.offered_records()
-                        ],
-                        "held": [
-                            {"tool": h.tool, "reason": h.reason}
-                            for h in conn_state.catalog.held_tools()
-                        ],
-                    },
-                )
+                return BrokerReply(ok=True, result=_connection_result(conn_state))
 
             if "admin" in params and not isinstance(params["admin"], bool):
                 return BrokerReply.invalid()
@@ -1033,6 +1261,7 @@ class RelayEngine(Engine, ControlEngine):
                 slot = conn.slot
                 owner = conn.owner
                 mcp_url = state.vendor.mcp_url
+                auth = state.auth
 
             # M9 / F-07: Empty or owner-mismatched slot offers nothing and is denied.
             if not self._slot_ready(conn):
@@ -1050,6 +1279,7 @@ class RelayEngine(Engine, ControlEngine):
                     mcp_url,
                     lambda client: client.call_tool(rec.vendor_tool_name, vendor_args),
                     owner=owner,
+                    auth=auth,
                 )
             except (TokenBindingError, Denied):
                 return BrokerReply.denied()

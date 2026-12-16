@@ -62,6 +62,9 @@ LICIT_ALLOWED_REASONS: frozenset[str | None] = (
             "pair_approved",
             "pair_locked",
             "grant_set",
+            # A person chose which commands of an MCP tool agents get (16 Dec 2026).
+            "allow_read",
+            "allow_all",
         }
     )
 )
@@ -333,6 +336,15 @@ class LicitStore:
                 )
 
     @staticmethod
+    def _migrate_connections_columns(conn: sqlite3.Connection) -> None:
+        """Add `held` (count of tools not offered) and `allow` to older `connections` tables."""
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(connections)").fetchall()}
+        if "held" not in cols:
+            conn.execute("ALTER TABLE connections ADD COLUMN held INTEGER NOT NULL DEFAULT 0")
+        if "allow" not in cols:
+            conn.execute("ALTER TABLE connections ADD COLUMN allow TEXT NOT NULL DEFAULT 'read'")
+
+    @staticmethod
     def _migrate_device_nonces_columns(conn: sqlite3.Connection) -> None:
         """Add `pool` column to older `device_nonces` tables (F-04)."""
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(device_nonces)").fetchall()}
@@ -424,10 +436,13 @@ class LicitStore:
                     owner TEXT,
                     slot_set INTEGER NOT NULL,
                     operations_json TEXT NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    held INTEGER NOT NULL DEFAULT 0,
+                    allow TEXT NOT NULL DEFAULT 'read'
                 )
                 """
             )
+            cls._migrate_connections_columns(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS private_connection_owners (
@@ -1439,7 +1454,7 @@ class LicitStore:
         if not isinstance(raw_conns, list):
             raise TypeError("description.connections must be a list")
 
-        validated: list[tuple[str, str, str | None, bool, list[dict[str, Any]]]] = []
+        validated: list[tuple[str, str, str | None, bool, list[dict[str, Any]], int, str]] = []
         seen_names: set[str] = set()
         seen_ops: set[str] = set()
         for item in raw_conns:
@@ -1467,6 +1482,17 @@ class LicitStore:
                 raise TypeError("slot_set must be a bool")
             if not isinstance(c_ops, list):
                 raise TypeError("operations must be a list")
+            # Optional (the relay sends them): tools it holds back, and read/all.
+            c_held_raw = item.get("held", [])
+            if isinstance(c_held_raw, list):
+                c_held = len(c_held_raw)
+            elif type(c_held_raw) is int and c_held_raw >= 0:
+                c_held = c_held_raw
+            else:
+                raise TypeError("held must be a list or a count")
+            c_allow = item.get("allow", "read")
+            if c_allow not in ("read", "all"):
+                raise ValueError("allow must be read or all")
 
             op_prefix = f"{c_name}_"
             ops_clean: list[dict[str, Any]] = []
@@ -1506,7 +1532,7 @@ class LicitStore:
                         "requires_any": op_req_clean,
                     }
                 )
-            validated.append((c_name, c_connector, c_owner, c_slot_set, ops_clean))
+            validated.append((c_name, c_connector, c_owner, c_slot_set, ops_clean, c_held, c_allow))
 
         with self._tx(commit=True) as conn:
             other_names: set[str] = set()
@@ -1525,7 +1551,7 @@ class LicitStore:
                 ).fetchall()
             }
 
-            for c_name, _, c_owner, _, ops_clean in validated:
+            for c_name, _, c_owner, _, ops_clean, _, _ in validated:
                 if c_name in other_names:
                     raise ValueError(
                         f"connection {c_name!r} already registered by another engine"
@@ -1570,12 +1596,13 @@ class LicitStore:
                         (old_name, old_owner, now),
                     )
             conn.execute("DELETE FROM connections WHERE engine = ?", (engine_name,))
-            for c_name, c_connector, c_owner, c_slot_set, ops_clean in validated:
+            for c_name, c_connector, c_owner, c_slot_set, ops_clean, c_held, c_allow in validated:
                 conn.execute(
                     """
                     INSERT INTO connections
-                        (name, engine, connector, owner, slot_set, operations_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (name, engine, connector, owner, slot_set, operations_json, updated_at,
+                         held, allow)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         c_name,
@@ -1585,6 +1612,8 @@ class LicitStore:
                         1 if c_slot_set else 0,
                         json.dumps(ops_clean, sort_keys=True, separators=(",", ":")),
                         now,
+                        c_held,
+                        c_allow,
                     ),
                 )
                 if c_owner is not None:
@@ -1624,6 +1653,8 @@ class LicitStore:
             "owner": str(row["owner"]) if row["owner"] is not None else None,
             "slot_set": bool(row["slot_set"]),
             "operations": [op["name"] for op in ops],
+            "held": int(row["held"]),
+            "allow": str(row["allow"]),
         }
 
     def connections_visible_to(self, person: str) -> list[dict[str, Any]]:
@@ -1633,7 +1664,7 @@ class LicitStore:
         with self._tx(commit=False) as conn:
             rows = conn.execute(
                 """
-                SELECT name, engine, connector, owner, slot_set, operations_json
+                SELECT name, engine, connector, owner, slot_set, operations_json, held, allow
                 FROM connections
                 WHERE owner IS NULL OR owner = ?
                 ORDER BY name
@@ -1653,7 +1684,7 @@ class LicitStore:
         with self._tx(commit=False) as conn:
             rows = conn.execute(
                 """
-                SELECT name, engine, connector, owner, slot_set, operations_json
+                SELECT name, engine, connector, owner, slot_set, operations_json, held, allow
                 FROM connections
                 ORDER BY name
                 """

@@ -165,6 +165,8 @@ class CompletedAuth:
     resource: str
     issuer: str
     registration_mode: str
+    # Set only for a client the person made at the vendor themselves (never a secret).
+    client_id: str | None = None
 
 
 # ----------------------------------------------------------- CIMD & PKCE
@@ -566,6 +568,19 @@ class OAuthManager:
             scopes=scopes,
         )
 
+    @staticmethod
+    def _own_client(
+        meta: DiscoveredOAuth, own: PreRegisteredClient
+    ) -> tuple[str, str | None, str, str]:
+        """A client the person registered at the vendor themselves ("bring your own")."""
+        if own.client_credential is None:
+            return own.client_id.strip(), None, "none", "byo"
+        if "client_secret_basic" in meta.auth_methods or "client_secret_post" not in meta.auth_methods:
+            method = "client_secret_basic"
+        else:
+            method = "client_secret_post"
+        return own.client_id.strip(), own.client_credential, method, "byo"
+
     def _register_client(
         self, meta: DiscoveredOAuth
     ) -> tuple[str, str | None, str, str]:
@@ -676,8 +691,15 @@ class OAuthManager:
         vendor_domain: str,
         listed: bool,
         requested_scopes: Sequence[str] | None = None,
+        allow_unlisted: bool = False,
+        own_client: PreRegisteredClient | None = None,
     ) -> tuple[str, str]:
-        """Reserve `connection_name`, discover, register and return `(auth_url, state)`."""
+        """Reserve `connection_name`, discover, register and return `(auth_url, state)`.
+
+        `allow_unlisted` is set only for a server a signed-in person connects from the
+        console. `own_client` is an OAuth client the person made at the vendor; it is
+        used instead of registering one, and its secret goes only into the safe slot.
+        """
         if not valid_person(person):
             raise ValueError("invalid person")
         if not valid_connection_name(connection_name):
@@ -686,8 +708,10 @@ class OAuthManager:
             raise ValueError("invalid slot")
         if owner is not None and not valid_person(owner):
             raise ValueError("invalid owner")
-        if not listed:
+        if not listed and not allow_unlisted:
             raise ValueError("only listed vendors may be connected")
+        if own_client is not None and not isinstance(own_client, PreRegisteredClient):
+            raise TypeError("own_client must be a PreRegisteredClient")
 
         now_start = float(self._clock())
         with self._lock:
@@ -708,7 +732,10 @@ class OAuthManager:
 
         try:
             meta = self.discover(mcp_url)
-            cid, ccred, auth_method, mode = self._register_client(meta)
+            if own_client is not None:
+                cid, ccred, auth_method, mode = self._own_client(meta, own_client)
+            else:
+                cid, ccred, auth_method, mode = self._register_client(meta)
             verifier, challenge = make_pkce_pair()
             state = secrets.token_urlsafe(32)
             now = float(self._clock())
@@ -727,7 +754,7 @@ class OAuthManager:
                 vendor_name=vendor_name,
                 vendor_domain=vendor_domain,
                 vendor_scopes=norm_req_scopes,
-                listed=True,
+                listed=bool(listed),
                 resource=meta.resource,
                 issuer=meta.issuer,
                 iss_supported=meta.iss_supported,
@@ -954,6 +981,7 @@ class OAuthManager:
             resource=matched.resource,
             issuer=matched.issuer,
             registration_mode=matched.registration_mode,
+            client_id=matched.client_id if matched.registration_mode == "byo" else None,
         )
         return completed, serialized
 

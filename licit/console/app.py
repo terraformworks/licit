@@ -32,6 +32,7 @@ from .. import devices, ports, wire
 from ..store import LicitStore, valid_caller_name
 from . import auth, mailer, proxy
 from .db import ConsoleDB
+from .directory import Directory, RegistryError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY = 1024 * 1024
@@ -96,8 +97,11 @@ class Console:
     """Everything one console process holds. Shared by all request threads."""
 
     def __init__(self, cfg, *, static_dir: Path | None = None,
-                 clock: Callable[[], float] = time.time, send_mail=None) -> None:
+                 clock: Callable[[], float] = time.time, send_mail=None,
+                 registry_fetch: Callable[[str], bytes] | None = None) -> None:
         console_isolation_check(cfg)
+        # The public MCP Registry, asked from this server (tests pass a fake fetch).
+        self.directory = Directory(registry_fetch, clock=clock)
         self.cfg = cfg
         self.clock = clock
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
@@ -411,6 +415,34 @@ def _authorize_url_ok(url: str) -> bool:
     return parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1")
 
 
+def _connect_url_ok(url: str, *, dev: bool) -> bool:
+    """https, a host name (not an IP literal), no user name or password, no query or
+    fragment. Dev mode also allows `http://127.0.0.1:<port>`."""
+    if len(url) > 2048 or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if not host or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return False
+    if parts.query or parts.fragment:
+        return False
+    if dev and parts.scheme == "http" and host == "127.0.0.1":
+        return True
+    if parts.scheme != "https":
+        return False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return False
+    except ValueError:
+        pass
+    return "." in host and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lbl)
+                               for lbl in host.rstrip(".").split("."))
+
+
 def _content_type(p: Path) -> str:
     ext = p.suffix.lower()
     known = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -539,6 +571,17 @@ class Api:
                                                          resources=frozenset(t["resources"])))
             except Exception:
                 _log("shared grant skipped")
+        # Shared MCP servers: only a founder or admin can connect one, and it is for everyone,
+        # so people who join later get it too (the connect routes grant current people).
+        for c in store.admin_connections_summary()["connections"]:
+            if c["engine"] != "relay" or c["owner"] is not None:
+                continue
+            try:
+                store.set_grant(person, c["name"], Grant(principal=person, provider=c["name"],
+                                                         workspace=c["name"],
+                                                         resources=frozenset({"all"})))
+            except Exception:
+                _log("shared grant skipped")
 
     def intake(self, method: str, path: str, body: dict | None = None) -> dict:
         try:
@@ -586,6 +629,10 @@ class Api:
             route = self.tool_connect
         elif m == "POST" and len(p) == 3 and p[0] == "tools" and p[2] == "key":
             route = lambda: self.tool_key(p[1])  # noqa: E731
+        elif m == "POST" and len(p) == 3 and p[0] == "tools" and p[2] == "allow":
+            route = lambda: self.tool_allow(p[1])  # noqa: E731
+        elif m == "GET" and p == ["directory"]:
+            route = self.directory
         elif m == "DELETE" and len(p) == 2 and p[0] == "tools":
             route = lambda: self.tool_delete(p[1])  # noqa: E731
         elif m == "GET" and p == ["agents"]:
@@ -825,12 +872,14 @@ class Api:
         for c in conns:
             rows[c["name"]] = {"kind": "mcp" if c["engine"] == "relay" else "connector",
                                "connector": c["connector"], "owner": c["owner"],
-                               "slot_set": c["slot_set"], "commands": len(c["operations"])}
+                               "slot_set": c["slot_set"], "commands": len(c["operations"]),
+                               "held": c.get("held", 0), "allow": c.get("allow", "read")}
         for t in self.db.tools():
             if t["name"] in rows or (t["owner"] is not None and t["owner"] != me):
                 continue
             rows[t["name"]] = {"kind": "connector", "connector": t["connector"],
-                               "owner": t["owner"], "slot_set": False, "commands": 0}
+                               "owner": t["owner"], "slot_set": False, "commands": 0,
+                               "held": 0, "allow": "read"}
         slots = self._slots()
         tools = []
         for real in sorted(rows, key=lambda n: (self._display(n), n)):
@@ -839,8 +888,10 @@ class Api:
             tools.append({"name": self._display(real), "id": real, "kind": r["kind"],
                           "connector": r["connector"],
                           "scope": "private" if r["owner"] else "shared", "owner": r["owner"],
-                          "key_set": bool(key_set), "commands": r["commands"], "held": 0,
-                          "granted": store.grant(me, real) is not None})
+                          "key_set": bool(key_set), "commands": r["commands"], "held": r["held"],
+                          "granted": store.grant(me, real) is not None,
+                          "allow": r["allow"],
+                          "source": "mcp" if r["kind"] == "mcp" else "builtin"})
         available = [{"connector": k, "label": v, "needs": "key"} for k, v in CONNECTORS.items()]
         available.append({"connector": "mcp", "label": "Another MCP server", "needs": "oauth"})
         return {"tools": tools, "available": available}
@@ -975,9 +1026,37 @@ class Api:
             raise ApiError(409, "relay_unavailable", "The connector service is not answering. Try again soon.")
         raise ApiError(404, "not_found", "That tool was not found.")
 
+    def _connect_target(self, target: str) -> str:
+        """What `/api/tools/connect` was given -> what the connect routes get.
+
+        An https address (checked here for shape; the relay checks where it resolves on
+        every request), a packaged vendor name, or a registry id looked up in the public
+        directory. Dev mode also accepts `http://127.0.0.1:<port>` so tests work.
+        """
+        if target.startswith("builtin:"):
+            raise ApiError(400, "use_key_tool", "Add GitHub or Linear with a key on the Tools page.")
+        if "://" in target:
+            if not _connect_url_ok(target, dev=self.cfg.mode == "dev"):
+                raise ApiError(400, "bad_target",
+                               "Use an https address with a host name, and no password in it.")
+            return target
+        if ports.valid_connection_name(target):
+            return target  # a vendor on Licit's packaged list
+        try:
+            item = self.c.directory.find(target)
+        except RegistryError:
+            raise ApiError(409, "registry_unavailable",
+                           "The public directory could not be reached. Use the server's address.") from None
+        if item is None:
+            raise ApiError(400, "not_in_directory", "That server is not in the directory.")
+        if item["kind"] != "remote" or not item["url"]:
+            raise ApiError(400, "runs_locally",
+                           "That server runs on a computer. Licit connects servers on the internet only.")
+        return item["url"]
+
     def tool_connect(self) -> dict:
         u = self.need_user()
-        target = self.s("target", max_len=500)
+        target = self.s("target", max_len=2048)
         name = self.s("name", max_len=32)
         if not ports.valid_connection_name(name):
             raise ApiError(400, "bad_name", "Use a short lowercase name: letters and digits, starting with a letter.")
@@ -991,18 +1070,73 @@ class Api:
                            f"Use at most {ports.PRIVATE_BASE_MAX} characters for a private tool's name.")
         if scope == "shared" and not ports.valid_shared_name(name):
             raise ApiError(400, "bad_name", "That name is kept for private tools. Choose another.")
+        allow = self.body.get("allow", "read")
+        if allow not in ("read", "all"):
+            raise ApiError(400, "bad_allow", "Choose read or all.")
+        auth_obj = self.body.get("auth", {"type": "oauth"})
+        self.body["auth"] = None
+        from ..connect_routes import ConnectRefused, parse_auth  # stdlib only
+
+        try:
+            kind, _ = parse_auth(auth_obj)  # checks the shape; values are never echoed
+        except ConnectRefused as exc:
+            raise ApiError(400, exc.code, exc.message) from None
+        target = self._connect_target(target)
         req_body: dict[str, Any] = {"person": u["person"], "target": target, "name": name,
-                                    "private": scope == "private"}
+                                    "private": scope == "private", "allow": allow, "auth": auth_obj}
         if scope == "shared" and self.is_staff():
             req_body["admin"] = True
-        status, reply = self._connect_routes("/internal/connect", req_body)
-        url = reply.get("authorize_url")
-        if 200 <= status < 300 and isinstance(url, str) and _authorize_url_ok(url):
-            return {"authorize_url": url}
+        try:
+            status, reply = self._connect_routes("/internal/connect", req_body)
+        finally:
+            req_body = {}
+            auth_obj = None
+        if 200 <= status < 300:
+            if kind == "oauth":
+                url = reply.get("authorize_url")
+                if isinstance(url, str) and _authorize_url_ok(url):
+                    return {"authorize_url": url}
+            elif (reply.get("ok") is True and type(reply.get("commands")) is int
+                  and type(reply.get("held")) is int):
+                return {"ok": True, "commands": reply["commands"], "held": reply["held"]}
         code = reply.get("error") if isinstance(reply.get("error"), str) else "connect_failed"
         if code == "relay_unavailable":
             raise ApiError(409, code, "Connecting MCP servers is not turned on here yet.")
-        raise ApiError(400, code[:40], "That server could not be connected.")
+        message = reply.get("message")
+        if not isinstance(message, str) or len(message) > 200:
+            message = "That server could not be connected."
+        out_status = status if status in (400, 403, 409) else 400
+        raise ApiError(out_status, code[:40], message)
+
+    def tool_allow(self, name: str) -> dict:
+        self.need_user()
+        allow = self.body.get("allow")
+        if allow not in ("read", "all"):
+            raise ApiError(400, "bad_allow", "Choose read or all.")
+        tool = self._known_tool(name)
+        if tool is None:
+            raise ApiError(404, "not_found", "That tool was not found.")
+        if not self._may_manage(tool):
+            raise ApiError(403, "not_allowed", "Only the founder or an admin can change a shared tool.")
+        if tool["kind"] != "mcp":
+            raise ApiError(409, "not_mcp", "Built-in tools offer read-only commands only.")
+        status, reply = self._connect_routes("/internal/allow", {
+            "person": self.user["person"], "name": tool["id"], "allow": allow, "admin": self.is_staff()})
+        if 200 <= status < 300 and reply.get("ok") is True:
+            return {"ok": True}
+        if reply.get("error") == "relay_unavailable" or status >= 500:
+            raise ApiError(409, "relay_unavailable", "The connector service is not answering. Try again soon.")
+        raise ApiError(404, "not_found", "That tool was not found.")
+
+    def directory(self) -> dict:
+        self.need_user()
+        q = (self.query.get("q") or [""])[0].strip()
+        cursor = (self.query.get("cursor") or [""])[0].strip() or None
+        if len(q) > 200:
+            raise ApiError(400, "bad_query", "Search with fewer words.")
+        if cursor is not None and (len(cursor) > 512 or not all(0x21 <= ord(c) <= 0x7E for c in cursor)):
+            raise ApiError(400, "bad_cursor", "That page marker is not valid.")
+        return self.c.directory.search(q, cursor)
 
     # ------------------------------------------------------------ agents
 
@@ -1096,7 +1230,9 @@ class Api:
         origin = self.cfg.public_origin.rstrip("/")
         return {"origin": origin, "login_command": f"licit login --url {origin}",
                 "mcp_add_command": "claude mcp add licit -- licit mcp",
-                "install_command": "npm i -g github:terraformworks/licit"}
+                "install_command": "npm i -g github:terraformworks/licit",
+                # The redirect address a person registers for their own OAuth app.
+                "oauth_redirect_uri": origin + "/oauth/callback"}
 
 
 # ---------------------------------------------------------------- server

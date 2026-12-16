@@ -127,6 +127,8 @@ class FakeVendorServer:
         omit_prm_resource: bool = False,
         omit_pkce_methods: bool = False,
         fail_tools_list: bool = False,
+        api_key_header: tuple[str, str] | None = None,
+        no_auth: bool = False,
     ) -> None:
         self.tools: list[dict[str, Any]] = list(tools or [])
         self.tool_handler = tool_handler or self._default_tool_handler
@@ -147,6 +149,11 @@ class FakeVendorServer:
         self.omit_prm_resource = omit_prm_resource
         self.omit_pkce_methods = omit_pkce_methods
         self.fail_tools_list = fail_tools_list
+        # Key-in-header mode: MCP requests must carry this (name, value); no OAuth.
+        self.api_key_header = api_key_header
+        # No sign-in at all.
+        self.no_auth = no_auth
+        self.key_rejections = 0
 
         self._lock = threading.RLock()
         self._cimd_docs: dict[str, dict[str, Any]] = {}
@@ -547,6 +554,16 @@ class FakeVendorServer:
                 )
 
             def _handle_mcp(self, raw: bytes) -> None:
+                if outer.no_auth or outer.api_key_header is not None:
+                    if outer.api_key_header is not None:
+                        h_name, h_value = outer.api_key_header
+                        if self.headers.get(h_name) != h_value:
+                            with outer._lock:
+                                outer.key_rejections += 1
+                            self._send_json(401, {"error": "bad key"})
+                            return
+                    self._dispatch_after_auth(raw)
+                    return
                 auth_hdr = self.headers.get("Authorization", "")
                 supplied_bearer: str | None = None
                 if auth_hdr.startswith("Bearer "):
@@ -562,7 +579,9 @@ class FakeVendorServer:
                 if not authorized:
                     self._send_unauthorized()
                     return
+                self._dispatch_after_auth(raw)
 
+            def _dispatch_after_auth(self, raw: bytes) -> None:
                 msg = json.loads(raw.decode("utf-8"))
                 method = msg.get("method", "")
                 rpc_id = msg.get("id")

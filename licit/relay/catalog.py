@@ -74,6 +74,7 @@ HELD_REASONS = frozenset(
         "relist_failed",
     }
 )
+ALLOW_CHOICES = frozenset({"read", "all"})
 _VENDOR_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _SAFE_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 _PIN_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -567,10 +568,18 @@ class RelayToolRecord:
     has_unsafe_parameter: bool = False
     is_unsupported: bool = False
     raw_tool: dict[str, Any] | None = None
+    # A server the owner connected themselves (from the console): its own
+    # `readOnlyHint` counts even when the vendor is not on the packaged list.
+    owner_added: bool = False
+    # "read": only read-only tools are offered. "all": the owner chose to offer every
+    # tool of this connection, including ones that change things.
+    allow: str = "read"
 
     def __post_init__(self) -> None:
         if self.operation.effect:
             raise ValueError("relay operations must never set effect=True")
+        if self.allow not in ALLOW_CHOICES:
+            raise ValueError("allow must be 'read' or 'all'")
 
     @property
     def provider(self) -> str:
@@ -586,11 +595,11 @@ class RelayToolRecord:
             return "unsupported"
         if not self.pin_matches:
             return "changed"
-        if not self.listed:
+        if not self.listed and not self.owner_added:
             return "unlisted_vendor"
         if self.has_unsafe_parameter:
             return "unsafe_parameter"
-        if not self.read_only_hint:
+        if not self.read_only_hint and self.allow != "all":
             return "needs_approvals"
         return None
 
@@ -599,8 +608,8 @@ class RelayToolRecord:
         return (
             not self.is_unsupported
             and self.held_reason is None
-            and self.listed
-            and self.read_only_hint
+            and (self.listed or self.owner_added)
+            and (self.read_only_hint or self.allow == "all")
             and self.pin_matches
             and not self.has_unsafe_parameter
         )
@@ -885,6 +894,8 @@ def _assemble_records(
     items: Sequence[tuple[Mapping[str, Any], str | None]],
     *,
     listed: bool,
+    owner_added: bool = False,
+    allow: str = "read",
 ) -> tuple[dict[str, RelayToolRecord], dict[str, RelayToolRecord]]:
     """Build records, holding colliding raw names or operation names as `unsupported` (M5)."""
     built: list[RelayToolRecord] = []
@@ -899,6 +910,7 @@ def _assemble_records(
             accepted_pin=accepted_pin,
             fallback_index=idx,
         )
+        rec = replace(rec, owner_added=bool(owner_added), allow=allow)
         built.append(rec)
         raw_counts[rec.vendor_tool_name] = raw_counts.get(rec.vendor_tool_name, 0) + 1
         if not rec.is_unsupported:
@@ -942,11 +954,17 @@ class ConnectionCatalog:
         tools: Sequence[Mapping[str, Any]],
         *,
         listed: bool,
+        owner_added: bool = False,
+        allow: str = "read",
     ) -> None:
         if not valid_connection_name(connection_name):
             raise ValueError("invalid connection_name")
+        if allow not in ALLOW_CHOICES:
+            raise ValueError("allow must be 'read' or 'all'")
         self._connection_name = connection_name
         self._listed = bool(listed)
+        self._owner_added = bool(owner_added)
+        self._allow = allow
         self._relist_failed = False
         self._change_notes: list[ChangeNote] = []
 
@@ -959,7 +977,8 @@ class ConnectionCatalog:
             items.append((raw_tool, pin))
 
         self._by_vendor_tool, self._by_operation = _assemble_records(
-            connection_name, items, listed=self._listed
+            connection_name, items, listed=self._listed,
+            owner_added=self._owner_added, allow=self._allow,
         )
 
     @classmethod
@@ -970,12 +989,16 @@ class ConnectionCatalog:
         *,
         listed: bool,
         relist_failed: bool = False,
+        owner_added: bool = False,
+        allow: str = "read",
     ) -> ConnectionCatalog:
         """Restore a catalog strictly from saved tool records and accepted pins (M9)."""
         if not valid_connection_name(connection_name):
             raise ValueError("invalid connection_name")
         if not isinstance(relist_failed, bool):
             raise ValueError("relist_failed must be a bool")
+        if allow not in ALLOW_CHOICES or not isinstance(owner_added, bool):
+            raise ValueError("invalid persisted allow or owner_added")
 
         items: list[tuple[Mapping[str, Any], str | None]] = []
         for entry in persisted_tools:
@@ -999,10 +1022,13 @@ class ConnectionCatalog:
         obj = cls.__new__(cls)
         obj._connection_name = connection_name
         obj._listed = bool(listed)
+        obj._owner_added = owner_added
+        obj._allow = allow
         obj._relist_failed = relist_failed
         obj._change_notes = []
         obj._by_vendor_tool, obj._by_operation = _assemble_records(
-            connection_name, items, listed=obj._listed
+            connection_name, items, listed=obj._listed,
+            owner_added=obj._owner_added, allow=obj._allow,
         )
         return obj
 
@@ -1039,6 +1065,26 @@ class ConnectionCatalog:
     @property
     def relist_failed(self) -> bool:
         return self._relist_failed
+
+    @property
+    def owner_added(self) -> bool:
+        return self._owner_added
+
+    @property
+    def allow(self) -> str:
+        return self._allow
+
+    def set_allow(self, allow: str) -> None:
+        """Offer read-only tools only (`read`) or every tool (`all`). Pins still apply."""
+        if allow not in ALLOW_CHOICES:
+            raise ValueError("allow must be 'read' or 'all'")
+        self._allow = allow
+        self._by_vendor_tool = {
+            k: replace(rec, allow=allow) for k, rec in self._by_vendor_tool.items()
+        }
+        self._by_operation = {
+            k: replace(rec, allow=allow) for k, rec in self._by_operation.items()
+        }
 
     @property
     def change_notes(self) -> list[ChangeNote]:
@@ -1134,7 +1180,8 @@ class ConnectionCatalog:
             items.append((raw_tool, accepted))
 
         next_by_vendor, next_by_op = _assemble_records(
-            self._connection_name, items, listed=self._listed
+            self._connection_name, items, listed=self._listed,
+            owner_added=self._owner_added, allow=self._allow,
         )
 
         for removed_name in sorted(set(self._by_vendor_tool) - seen_names):

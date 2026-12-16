@@ -48,7 +48,8 @@ REQUEST_WINDOW_S = 60
 
 AUDIENCES = frozenset({"broker", "relay"})
 CONTROL_ACTIONS = frozenset(
-    {"begin_connect", "finish_connect", "relist", "approve_change", "disconnect", "client_metadata"}
+    {"begin_connect", "finish_connect", "relist", "approve_change", "disconnect", "client_metadata",
+     "connect_direct", "set_allow"}
 )
 
 HEADER_DEVICE = "licit-device"

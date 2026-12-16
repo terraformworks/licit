@@ -16,6 +16,7 @@ import json
 import math
 import re
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -92,7 +93,11 @@ def _encode_reply(reply: BrokerReply) -> bytes:
 
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = False
+    # Linux: SO_REUSEADDR only lets a restart rebind past old TIME_WAIT connections; it never
+    # lets a second socket take a port someone is listening on. A live upgrade on 16 Dec 2026
+    # left the broker unable to rebind for about 45 s without it. On macOS and BSD the same flag
+    # would allow port shadowing, so it stays off there.
+    allow_reuse_address = sys.platform.startswith("linux")
     daemon_threads = True
     request_queue_size = 64
 

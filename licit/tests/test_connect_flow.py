@@ -252,7 +252,7 @@ class ConnectFlowTest(unittest.TestCase):
         self.assertIsNotNone(self.store.grant("alice", agent_id))
         self.assertIsNone(self.store.grant("bob", agent_id))
 
-    def test_2_shared_connect_waits_for_admin(self) -> None:
+    def test_2_shared_connect_reaches_everyone(self) -> None:
         # Shared connect without admin (or with admin=False) is refused; non-bool admin is 400.
         st_missing, rep_missing = self._begin(
             {"person": "alice", "target": "fakevendor", "name": "team", "private": False}
@@ -272,13 +272,14 @@ class ConnectFlowTest(unittest.TestCase):
 
         status, page, code = self._connect("alice", "team", False, admin=True)
         self.assertEqual(status, 200)
-        self.assertIn("An admin now chooses who gets it.", page)
+        self.assertIn("Everyone on the team can use it now.", page)
         self.assertIn("team", page)
         shared = {c["name"]: c for c in self.store.connections_visible_to("bob")}
         self.assertIn("team", shared)
         self.assertIsNone(shared["team"]["owner"])
-        self.assertIsNone(self.store.grant("alice", "team"))
-        self.assertIsNone(self.store.grant("bob", "team"))
+        # A shared MCP tool made by an admin reaches every current person at once.
+        self.assertIsNotNone(self.store.grant("alice", "team"))
+        self.assertIsNotNone(self.store.grant("bob", "team"))
         self.__class__.used_code2 = code
 
     def test_3_console_token_is_required(self) -> None:
