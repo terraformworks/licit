@@ -416,7 +416,7 @@
     Promise.all([api('GET', '/api/agents'), api('GET', '/api/install')]).then(function (res) {
       var a = res[0], inst = res[1];
       var steps = [
-        ['1. Install Licit on the computer where the agent runs.', inst.install_command],
+        ['1. Install the licit command on the computer where the agent runs. It needs Node 20 or newer.', inst.install_command],
         ['2. Sign this computer in. You will see a code.', inst.login_command],
         ['3. Add Licit to Claude Code.', inst.mcp_add_command]];
       var how = el('div', { class: 'card' }, el('h3', { text: 'Connect an agent' }));
@@ -577,7 +577,7 @@
       { time: '2026-12-16T05:10:00Z', person: 'Owner', agent: 'laptop', command: 'github issues list', outcome: 'allowed' },
       { time: '2026-12-16T05:12:00Z', person: 'Owner', agent: 'laptop', command: 'github pr merge', outcome: 'held' }] });
     if (path === '/api/install') return ok({ origin: 'https://licit.example.test',
-      install_command: 'curl -fsSL https://licit.example.test/install.sh | sh',
+      install_command: 'npm i -g github:terraformworks/licit',
       login_command: 'licit login https://licit.example.test',
       mcp_add_command: 'claude mcp add licit -- licit mcp' });
     return bad(404, 'not_found', 'Not found.');

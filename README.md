@@ -24,7 +24,18 @@ Prefer a terminal? `sh licit-install.sh` opens a local setup page that does the 
 
 ## Connect an agent
 
-On the dashboard, open **Agents** and follow the commands there. The agent's computer runs `licit login --url <your Licit address>`, you approve the code, and `licit tools` works.
+Agents use Licit as a command. On the computer where the agent runs:
+
+```
+npm i -g github:terraformworks/licit
+licit login --url <your Licit address>
+```
+
+`login` shows a code. Approve it on the dashboard's **Agents** page. Then `licit tools` lists what that agent may use.
+
+For agent apps that only take MCP servers, the same command is the bridge: `claude mcp add licit -- licit mcp`.
+
+No Node? `curl -fsSL <your Licit address>/install.sh | sh -s -- <your Licit address>` installs a Python version of the same command.
 
 ## What is where
 
@@ -32,6 +43,7 @@ On the dashboard, open **Agents** and follow the commands there. The agent's com
 |---|---|
 | `licit/` | Licit: the front, the broker, the relay, the dashboard (`console/`), the AWS install (`aws/`), the local setup page (`setup/`) |
 | `docs/` | The public website and its setup page |
+| `cli/` | The `licit` command, in Node, with no dependencies |
 | `core/`, `connectors/`, `trial/` | The gateway core, the GitHub and Linear connectors, and the wire rules they share |
 | `licit/V0.md` | What v0 is, how its parts talk, and its honest limits |
 | `licit/QUICKSTART.md` | The longer walk-through |

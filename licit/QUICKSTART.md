@@ -33,7 +33,7 @@ This opens a setup page in your browser. It shows your AWS profiles, what it wil
 On the computer where your agent works:
 
 ```bash
-curl -fsSL <your Licit address>/install.sh | sh -s -- <your Licit address>
+npm i -g github:terraformworks/licit
 licit login --url <your Licit address>
 claude mcp add licit -- licit mcp
 ```

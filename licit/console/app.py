@@ -864,7 +864,7 @@ class Api:
         origin = self.cfg.public_origin.rstrip("/")
         return {"origin": origin, "login_command": f"licit login --url {origin}",
                 "mcp_add_command": "claude mcp add licit -- licit mcp",
-                "install_command": f"curl -fsSL {origin}/install.sh | sh -s -- {origin}"}
+                "install_command": "npm i -g github:terraformworks/licit"}
 
 
 # ---------------------------------------------------------------- server
