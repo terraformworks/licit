@@ -16,6 +16,8 @@ It starts Licit and opens the dashboard with a one-time link to set your passwor
 
 ## Install it in your own AWS account
 
+**Paused on 16 Dec 2026.** A review found that the first installer sent data over an unencrypted hop inside AWS. The install is switched off until that is fixed. Do not use an old copy of the template.
+
 Open the setup page and press **Launch on AWS**: <https://terraformworks.github.io/licit/start/>
 
 AWS opens its own "create stack" page in your account with everything filled in. You press Create. It makes one small server and a secure web address for it, about US$20 a month. Licit's website never sees your account. Details: `licit/aws/README.md`.

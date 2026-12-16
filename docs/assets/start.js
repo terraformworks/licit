@@ -1,5 +1,8 @@
 'use strict';
 
+// Set to false when the installer is safe to use again.
+var PAUSED = true;
+var PAUSED_TEXT = 'Setup is paused while a security problem in the installer is fixed. Please do not install yet.';
 var TEMPLATE_URL = 'https://licit-install.s3.ap-southeast-2.amazonaws.com/licit-template.json';
 var TOKEN_KEY = 'licit-owner-token';
 var POLL_MS = 5000;
@@ -219,7 +222,11 @@ if (typeof document !== 'undefined') {
     $('back-2').addEventListener('click', function () { showStep(1); });
     $('next-2').addEventListener('click', function () { showStep(3); });
     $('back-3').addEventListener('click', function () { showStep(2); });
-    $('launch').addEventListener('click', launch);
+    $('launch').addEventListener('click', function () {
+      if (PAUSED) { var e = $('launch-error'); e.textContent = PAUSED_TEXT; e.hidden = false; return; }
+      launch();
+    });
+    if (PAUSED) { var note = $('paused-note'); if (note) { note.textContent = PAUSED_TEXT; note.hidden = false; } }
     $('console-url').addEventListener('input', onUrlInput);
     $('open').addEventListener('click', openLicit);
     $('start-over').addEventListener('click', startOver);
