@@ -14,11 +14,16 @@
       else if (attrs[k] === true) n.setAttribute(k, '');
       else if (attrs[k] !== false && attrs[k] != null) n.setAttribute(k, attrs[k]);
     });
+    var kids = [];
     for (var i = 2; i < arguments.length; i++) {
-      var c = arguments[i];
-      if (c == null || c === false) continue;
-      n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+      // A child may be one node, a string, or a list of them.
+      if (Array.isArray(arguments[i])) kids = kids.concat(arguments[i]);
+      else kids.push(arguments[i]);
     }
+    kids.forEach(function (c) {
+      if (c == null || c === false) return;
+      n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    });
     return n;
   }
   function field(label, attrs, hint) {
