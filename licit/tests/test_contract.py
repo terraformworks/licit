@@ -26,7 +26,12 @@ from licit.ports import (
     BrokerReply,
     Caller,
     Connection,
+    belongs_to,
+    is_private_id,
+    owner_tag,
+    private_connection_id,
     valid_connection_name,
+    valid_shared_name,
     valid_slot,
 )
 from licit.signing import (
@@ -75,6 +80,13 @@ class PortsTest(unittest.TestCase):
         self.assertTrue(valid_connection_name("linear2"))
         for bad in ("my_linear", "my-linear", "Linear", "", "1x"):
             self.assertFalse(valid_connection_name(bad), bad)
+        # Front-side review F-03: a connection may not take one of the door's own words.
+        for reserved in ("licit", "tfw", "tools", "search", "whoami", "call", "help", "connect"):
+            self.assertFalse(valid_connection_name(reserved), reserved)
+            with self.assertRaises(ValueError):
+                Connection(name=reserved, connector="github", slot="github")
+            with self.assertRaises(ValueError):
+                private_connection_id(reserved, "alice")
 
     def test_frame_rejects_mismatched_grant(self):
         with self.assertRaises(ValueError):
@@ -119,6 +131,29 @@ class PortsTest(unittest.TestCase):
             Connection(name="my_linear", connector="linear", slot="x")
         with self.assertRaises(ValueError):
             Caller(kind="root", key="x")
+
+    def test_private_names_never_collide_across_people(self):
+        # Relay review B1: a second person asking for a private name that is
+        # taken must not be refused, or the refusal tells them it exists.
+        alice = private_connection_id("linear", "alice")
+        bob = private_connection_id("linear", "bob")
+        self.assertNotEqual(alice, bob)
+        self.assertEqual(alice, private_connection_id("linear", "alice"))
+        for name in (alice, bob):
+            self.assertTrue(valid_connection_name(name), name)
+            self.assertTrue(is_private_id(name))
+            self.assertFalse(valid_shared_name(name))
+        self.assertTrue(belongs_to(alice, "alice"))
+        self.assertFalse(belongs_to(alice, "bob"))
+        self.assertFalse(belongs_to("linear", "alice"))
+        self.assertTrue(alice.endswith("x" + owner_tag("alice")))
+        self.assertTrue(valid_shared_name("linear") and valid_shared_name("github"))
+        longest = "a" * 23
+        self.assertTrue(valid_connection_name(private_connection_id(longest, "a-person-with-a-long-name")))
+        for bad_name, bad_owner in (("a" * 24, "alice"), ("my_linear", "alice"), ("", "alice"), ("linear", "Alice"), ("linear", "")):
+            with self.assertRaises(ValueError):
+                private_connection_id(bad_name, bad_owner)
+        Connection(name=alice, connector="relay", slot="relay-a", owner="alice")  # fits the type
 
     def test_connection_ceiling(self):
         # F-11: the engine can cap what any signed frame may ask for.

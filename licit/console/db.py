@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     csrf TEXT NOT NULL,
     expires INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS guesses (
+    key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL,
+    lockouts INTEGER NOT NULL,
+    locked_until INTEGER NOT NULL,
+    last INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tools (
     name TEXT PRIMARY KEY,
     connector TEXT NOT NULL,
@@ -58,6 +65,11 @@ CREATE TABLE IF NOT EXISTS tools (
 """
 
 INVITE_SECONDS = 7 * 24 * 3600
+# Wrong guesses are forgotten after this long without a new one; until then each new
+# lockout lasts twice as long as the one before (see `guess_failed`).
+GUESS_MEMORY_SECONDS = 6 * 3600
+GUESS_LOCK_BASE_SECONDS = 60
+GUESS_LOCK_MAX_SECONDS = 3600
 
 
 class ConsoleDB:
@@ -120,6 +132,10 @@ class ConsoleDB:
     def users(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._q("SELECT id, email, name, role, person, created FROM users ORDER BY id")]
 
+    def user_by_person(self, person: str) -> dict[str, Any] | None:
+        rows = self._q("SELECT id, email, name, role, person FROM users WHERE person = ?", (person,))
+        return dict(rows[0]) if rows else None
+
     def person_taken(self, person: str) -> bool:
         return bool(self._q("SELECT 1 FROM users WHERE person = ?", (person,)))
 
@@ -161,6 +177,51 @@ class ConsoleDB:
 
     def prune_sessions(self) -> None:
         self._x("DELETE FROM sessions WHERE expires <= ?", (self.now(),))
+
+    def end_sessions_for_person(self, person: str) -> int:
+        """Sign `person` out everywhere. Returns how many sessions ended."""
+        cur = self._x(
+            "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE person = ?)", (person,)
+        )
+        return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------ wrong guesses
+
+    def guess_locked(self, key: str) -> int:
+        """Seconds until `key` may try again; 0 when it may try now."""
+        rows = self._q("SELECT locked_until FROM guesses WHERE key = ?", (key,))
+        if not rows:
+            return 0
+        return max(0, int(rows[0]["locked_until"]) - self.now())
+
+    def guess_failed(self, key: str, limit: int) -> None:
+        """Count one wrong guess for `key`. Every `limit` wrong guesses lock it, longer each time."""
+        now = self.now()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM guesses WHERE last < ? AND locked_until < ?",
+                (now - GUESS_MEMORY_SECONDS, now),
+            )
+            row = self._conn.execute(
+                "SELECT failures, lockouts, locked_until FROM guesses WHERE key = ?", (key,)
+            ).fetchone()
+            failures, lockouts, locked_until = (
+                (int(row["failures"]), int(row["lockouts"]), int(row["locked_until"])) if row else (0, 0, 0)
+            )
+            failures += 1
+            if failures >= limit:
+                lockouts += 1
+                wait = min(GUESS_LOCK_BASE_SECONDS * 2 ** min(lockouts - 1, 20), GUESS_LOCK_MAX_SECONDS)
+                locked_until = now + wait
+                failures = 0
+            self._conn.execute(
+                "INSERT OR REPLACE INTO guesses (key, failures, lockouts, locked_until, last)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (key, failures, lockouts, locked_until, now),
+            )
+
+    def guess_clear(self, key: str) -> None:
+        self._x("DELETE FROM guesses WHERE key = ?", (key,))
 
     # ------------------------------------------------------------ invites
 

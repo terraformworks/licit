@@ -37,6 +37,33 @@ MAX_SLOT_FILE_BYTES = 128 * 1024
 AAD_PREFIX = b"licit-safe-v1\n"
 _ENVELOPE_KEYS = frozenset({"v", "owner", "updated_at", "nonce", "sealed"})
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+def _mkdir_0700(path: Path) -> None:
+    """Create `path` and any missing parents with mode 0700 without chmodding symlinks."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ValueError("directory path must not be a symlink")
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            if d.is_symlink():
+                raise ValueError("directory path must not be a symlink") from None
+            continue
+        dir_fd = os.open(d, os.O_RDONLY | _NOFOLLOW | _O_DIRECTORY)
+        try:
+            os.fchmod(dir_fd, 0o700)
+        finally:
+            os.close(dir_fd)
 
 
 def _require_crypto() -> None:
@@ -56,7 +83,7 @@ def _valid_value(value: Any) -> bool:
         return False
     if "\x00" in value:
         return False
-    if value[0] in ("\n", "\r") or value[-1] in ("\n", "\r"):
+    if "\n" in value or "\r" in value:
         return False
     return True
 
@@ -115,8 +142,8 @@ def _prepare_root_and_aead(root: str | Path, key_file: str | Path) -> tuple[Path
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("key file must be a regular file")
-        if stat.S_IMODE(st.st_mode) != 0o600:
-            raise PermissionError("key file mode must be 0600")
+        if stat.S_IMODE(st.st_mode) not in (0o400, 0o600):
+            raise PermissionError("key file mode must be 0400 or 0600")
         raw = os.read(fd, MAX_KEY_FILE_BYTES + 1)
     finally:
         os.close(fd)
@@ -137,11 +164,24 @@ def _prepare_root_and_aead(root: str | Path, key_file: str | Path) -> tuple[Path
     del key_bytes
 
     if not root_path.exists():
-        root_path.mkdir(parents=True, mode=0o700)
-        os.chmod(root_path, 0o700)
-    else:
-        if not root_path.is_dir():
+        _mkdir_0700(root_path)
+
+    try:
+        dir_fd = os.open(root_path, os.O_RDONLY | _NOFOLLOW | _O_DIRECTORY)
+    except NotADirectoryError:
+        raise ValueError("safe root must be a directory") from None
+    except OSError as exc:
+        if root_path.is_symlink():
+            raise ValueError("safe root must not be a symlink") from None
+        raise PermissionError("cannot open safe root") from exc
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
             raise ValueError("safe root must be a directory")
+        if stat.S_IMODE(dir_st.st_mode) & 0o077:
+            raise PermissionError("safe root must not be accessible by group or others")
+    finally:
+        os.close(dir_fd)
 
     return root_path.resolve(), aead
 
@@ -158,6 +198,8 @@ def _read_envelope(path: Path) -> tuple[str | None, int, bytes, bytes]:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
+            raise Unavailable("Unavailable")
+        if stat.S_IMODE(st.st_mode) & 0o077:
             raise Unavailable("Unavailable")
         chunks: list[bytes] = []
         total = 0
@@ -251,13 +293,20 @@ class FileSafe:
         if not valid_slot(slot):
             raise ValueError("bad slot name")
         try:
-            owner, updated_at, _nonce, _sealed = _read_envelope(self._slot_path(slot))
+            owner, updated_at, nonce, sealed = _read_envelope(self._slot_path(slot))
         except FileNotFoundError:
             return SlotState(slot=slot, is_set=False, owner=None, updated_at=None)
+        plaintext: bytes | None = None
+        try:
+            plaintext = self._aead.decrypt(nonce, sealed, _aad(slot, owner))
+        except Exception:  # noqa: BLE001 - fail closed on any AEAD verification failure
+            raise Unavailable("Unavailable") from None
+        finally:
+            del plaintext
         return SlotState(slot=slot, is_set=True, owner=owner, updated_at=updated_at)
 
     def list_slots(self) -> list[SlotState]:
-        """Describe every slot currently on disk, sorted by slot name. Never reads values."""
+        """Describe every slot currently on disk, sorted by slot name. Never returns values."""
         states: list[SlotState] = []
         for entry in sorted(self._root.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".sealed") or entry.is_symlink():
@@ -265,7 +314,10 @@ class FileSafe:
             slot = entry.name[: -len(".sealed")]
             if not valid_slot(slot):
                 continue
-            states.append(self.describe(slot))
+            try:
+                states.append(self.describe(slot))
+            except Unavailable:
+                states.append(SlotState(slot=slot, is_set=False, owner=None, updated_at=None))
         return states
 
 

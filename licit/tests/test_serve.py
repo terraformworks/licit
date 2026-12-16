@@ -19,8 +19,11 @@ from typing import Any
 
 from licit import serve, v0config
 from licit.link import SignedHttpLink
+from licit.ports import private_connection_id
 from licit.signing import load_private_key
 from licit.store import LicitStore
+
+LIN = private_connection_id("lin", "alice")
 
 GATEWAY = Path(__file__).resolve().parents[2]
 FAKE_KEY = "ghp_FAKEFAKEFAKE_not_a_real_key"
@@ -163,7 +166,8 @@ class ServeTest(unittest.TestCase):
         tok = {"x-licit-intake": Path(c.intake_token_file).read_text().strip(), "Content-Type": "application/json"}
         self.assertEqual(_get(c.intake_port, "/slots")[0], 403)
         s, b = _get(c.intake_port, "/connections", method="POST", headers=tok,
-                    body={"name": "gh", "connector": "github", "owner": None, "scope": "shared"})
+                    body={"name": "gh", "connector": "github", "owner": None, "scope": "shared",
+                          "workspace": "acme", "resources": ["acme/app"]})
         self.assertEqual((s, b), (200, {"ok": True}))
         s, b = _get(c.intake_port, "/slots/gh", method="PUT", headers=tok, body={"value": FAKE_KEY, "owner": None})
         self.assertEqual((s, b), (200, {"ok": True}))
@@ -182,7 +186,8 @@ class ServeTest(unittest.TestCase):
 
         # The live refresh: a connection added now reaches the store through the refresher.
         s, _ = _get(c.intake_port, "/connections", method="POST", headers=tok,
-                    body={"name": "lin", "connector": "linear", "owner": "alice", "scope": "private"})
+                    body={"name": LIN, "connector": "linear", "owner": "alice", "scope": "private",
+                          "workspace": "w", "resources": ["TEAM"]})
         self.assertEqual(s, 200)
         with tempfile.TemporaryDirectory() as t2:
             other = LicitStore(Path(t2) / "front.sqlite")
@@ -192,11 +197,11 @@ class ServeTest(unittest.TestCase):
                 ref = serve.EngineRefresher(other, {"broker": link}, interval_s=0.2)
                 ref.start()
                 time.sleep(0.5)
-                self.assertEqual(other.engine_for_connection("lin"), "broker")
+                self.assertEqual(other.engine_for_connection(LIN), "broker")
                 broker.send_signal(signal.SIGTERM)
                 self.assertEqual(broker.wait(timeout=5), 0)
                 time.sleep(0.5)  # engine down: last good description is kept
-                self.assertEqual(other.engine_for_connection("lin"), "broker")
+                self.assertEqual(other.engine_for_connection(LIN), "broker")
                 ref.stop()
             finally:
                 other.close()
@@ -208,6 +213,41 @@ class ServeTest(unittest.TestCase):
         self.assertIn("listening on", logs)
         self.assertNotIn(FAKE_KEY, logs)
         self.assertNotIn(tok["x-licit-intake"], logs)
+
+
+class ConfigCheckTests(unittest.TestCase):
+    """`v0config.from_dict` refuses settings that would weaken the console (review F-10)."""
+
+    def base(self, **kw: Any) -> dict:
+        raw = json.loads(v0config.aws_config(public_origin="https://licit.example.test",
+                                             edge_secret="e" * 32, owner_token_sha256="ab" * 32).to_json())
+        raw.update(kw)
+        return raw
+
+    def test_good_configs_load(self) -> None:
+        self.assertEqual(v0config.from_dict(self.base()).mode, "aws")
+        with tempfile.TemporaryDirectory() as d:
+            dev = json.loads(v0config.dev_config(d).to_json())
+            self.assertEqual(v0config.from_dict(dev).mode, "dev")
+
+    def test_bad_configs_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            dev = json.loads(v0config.dev_config(d).to_json())
+        bad = [
+            self.base(public_origin="http://localhost.evil.test"),
+            self.base(public_origin="http://127.0.0.1.evil.test:8080"),
+            self.base(public_origin="http://127.0.0.1:8080"),  # aws needs https
+            self.base(edge_secret="x"),
+            self.base(edge_secret=None),
+            {**dev, "console_bind": "0.0.0.0"},
+            {**dev, "public_origin": "http://localhost.evil.test:8080"},
+            {},
+            [],
+            {"mode": "dev"},
+        ]
+        for raw in bad:
+            with self.assertRaises(ValueError, msg=str(raw)[:80]):
+                v0config.from_dict(raw)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

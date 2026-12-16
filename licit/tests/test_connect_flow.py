@@ -27,6 +27,7 @@ from typing import Any
 
 from licit import connect_routes, serve_relay
 from licit.link import SignedHttpLink
+from licit.ports import private_connection_id
 from licit.safe_file import init_key_file
 from licit.signing import PrivateKey
 from licit.store import LicitStore
@@ -172,9 +173,14 @@ class ConnectFlowTest(unittest.TestCase):
         self.bodies.append(raw)
         return status, raw.decode()
 
-    def _connect(self, person: str, name: str, private: bool) -> tuple[int, str, str]:
-        status, reply = self._begin({"person": person, "target": "fakevendor",
-                                     "name": name, "private": private})
+    def _connect(
+        self, person: str, name: str, private: bool, *, admin: bool | None = None
+    ) -> tuple[int, str, str]:
+        body: dict[str, Any] = {"person": person, "target": "fakevendor",
+                                "name": name, "private": private}
+        if admin is not None:
+            body["admin"] = admin
+        status, reply = self._begin(body)
         self.assertEqual(status, 200, reply)
         code, state, iss = self.vendor.simulate_consent(reply["authorize_url"])
         self.assertTrue(reply["authorize_url"].startswith(self.vendor.issuer + "/authorize?"))
@@ -185,13 +191,19 @@ class ConnectFlowTest(unittest.TestCase):
     # ------------------------------------------------------------ tests
 
     def test_1_private_connect_end_to_end(self) -> None:
+        alice_demo = private_connection_id("demo", "alice")
+        bob_demo = private_connection_id("demo", "bob")
+        self.assertNotEqual(alice_demo, bob_demo)
+
         status, page, code = self._connect("alice", "demo", True)
         self.assertEqual(status, 200)
         self.assertIn("Connected. You can close this tab.", page)
+        self.assertIn(alice_demo, page)
         self.assertNotIn(code, page)
+        first_state = self.last_state
 
         desc = self.link.describe()
-        demo = [c for c in desc["connections"] if c["name"] == "demo"]
+        demo = [c for c in desc["connections"] if c["name"] == alice_demo]
         self.assertEqual(len(demo), 1)
         self.assertEqual(demo[0]["owner"], "alice")
         self.assertTrue(demo[0]["listed"])
@@ -200,21 +212,68 @@ class ConnectFlowTest(unittest.TestCase):
         self.assertTrue(any("list_issues" in n for n in op_names), op_names)
         self.assertFalse(any("create_issue" in n for n in op_names), op_names)
 
-        self.assertIn("demo", {c["name"] for c in self.store.connections_visible_to("alice")})
-        self.assertNotIn("demo", {c["name"] for c in self.store.connections_visible_to("bob")})
-        self.assertIsNotNone(self.store.grant("alice", "demo"))
-        self.assertIsNone(self.store.grant("bob", "demo"))
+        # Bob connects a private tool with the same requested name "demo"; each sees only their own.
+        b_status, b_page, b_code = self._connect("bob", "demo", True)
+        self.assertEqual(b_status, 200)
+        self.assertIn("Connected. You can close this tab.", b_page)
+        self.assertIn(bob_demo, b_page)
+        self.assertNotIn(b_code, b_page)
+
+        alice_visible = {c["name"] for c in self.store.connections_visible_to("alice")}
+        bob_visible = {c["name"] for c in self.store.connections_visible_to("bob")}
+        self.assertIn(alice_demo, alice_visible)
+        self.assertNotIn(bob_demo, alice_visible)
+        self.assertIn(bob_demo, bob_visible)
+        self.assertNotIn(alice_demo, bob_visible)
+        self.assertIsNotNone(self.store.grant("alice", alice_demo))
+        self.assertIsNone(self.store.grant("alice", bob_demo))
+        self.assertIsNotNone(self.store.grant("bob", bob_demo))
+        self.assertIsNone(self.store.grant("bob", alice_demo))
 
         # The same callback twice does not work.
-        st2, page2 = self._callback({"state": self.last_state, "code": code})
+        st2, page2 = self._callback({"state": first_state, "code": code})
         self.assertEqual(st2, 400)
         self.assertIn("That link didn't work. Run connect again.", page2)
         self.__class__.used_code = code
 
+    def test_1b_agent_connect_is_always_private(self) -> None:
+        out = self.routes.connect("alice", "fakevendor", "agenttool", False)
+        self.assertIn("authorize_url", out)
+        self.assertIn("note", out)
+        self.assertIn("private", out["note"].lower())
+        code, state, iss = self.vendor.simulate_consent(out["authorize_url"])
+        page_status, page = self._callback({"state": state, "code": code, "iss": iss})
+        self.assertEqual(page_status, 200)
+        agent_id = private_connection_id("agenttool", "alice")
+        self.assertIn("Connected. You can close this tab.", page)
+        self.assertIn(agent_id, page)
+        self.assertIn(agent_id, {c["name"] for c in self.store.connections_visible_to("alice")})
+        self.assertNotIn(agent_id, {c["name"] for c in self.store.connections_visible_to("bob")})
+        self.assertIsNotNone(self.store.grant("alice", agent_id))
+        self.assertIsNone(self.store.grant("bob", agent_id))
+
     def test_2_shared_connect_waits_for_admin(self) -> None:
-        status, page, code = self._connect("alice", "team", False)
+        # Shared connect without admin (or with admin=False) is refused; non-bool admin is 400.
+        st_missing, rep_missing = self._begin(
+            {"person": "alice", "target": "fakevendor", "name": "team", "private": False}
+        )
+        self.assertEqual(st_missing, 403)
+        self.assertEqual(rep_missing["error"], "refused")
+        st_false, rep_false = self._begin(
+            {"person": "alice", "target": "fakevendor", "name": "team", "private": False, "admin": False}
+        )
+        self.assertEqual(st_false, 403)
+        self.assertEqual(rep_false["error"], "refused")
+        for bad_admin in (1, "true", None, []):
+            st_bad, _ = self._begin(
+                {"person": "alice", "target": "fakevendor", "name": "team", "private": False, "admin": bad_admin}
+            )
+            self.assertEqual(st_bad, 400)
+
+        status, page, code = self._connect("alice", "team", False, admin=True)
         self.assertEqual(status, 200)
         self.assertIn("An admin now chooses who gets it.", page)
+        self.assertIn("team", page)
         shared = {c["name"]: c for c in self.store.connections_visible_to("bob")}
         self.assertIn("team", shared)
         self.assertIsNone(shared["team"]["owner"])
@@ -227,6 +286,35 @@ class ConnectFlowTest(unittest.TestCase):
         self.assertEqual(self._begin(body, token="wrong-token-fake")[0], 403)
         self.assertEqual(self._begin(body, token=None)[0], 403)
         self.assertEqual(self._begin(body, token=CONSOLE_TOKEN + "x")[0], 403)
+
+    def _disconnect(self, body: dict[str, Any], token: str | None = CONSOLE_TOKEN) -> tuple[int, dict]:
+        headers = {connect_routes.CONSOLE_HEADER: token} if token is not None else {}
+        status, raw = _http("POST", self.routes.url + "/internal/disconnect", body=body, headers=headers)
+        self.bodies.append(raw)
+        return status, (json.loads(raw) if raw else {})
+
+    def test_3b_disconnect_removes_the_connection_at_the_relay(self) -> None:
+        gone = private_connection_id("gone", "alice")
+        status, _, _ = self._connect("alice", "gone", True)
+        self.assertEqual(status, 200)
+        self.assertIn(gone, {c["name"] for c in self.link.describe()["connections"]})
+        token_file = Path(self.cfg.relay_data) / "safe" / f"relay-{gone}.sealed"
+        self.assertTrue(token_file.exists())  # the relay keeps tokens in <relay_data>/safe/
+        body = {"person": "alice", "name": gone, "admin": False}
+        self.assertEqual(self._disconnect(body, token=None)[0], 403)
+        self.assertEqual(self._disconnect(body, token="wrong-token-fake")[0], 403)
+        # Someone else, even with the admin flag, gets the same answer as for a name that doesn't exist.
+        st_bob, rep_bob = self._disconnect({"person": "bob", "name": gone, "admin": True})
+        st_none, rep_none = self._disconnect({"person": "bob", "name": "nosuchtool", "admin": True})
+        self.assertEqual((st_bob, rep_bob), (st_none, rep_none))
+        self.assertEqual(st_bob, 404)
+        self.assertEqual(self._disconnect({**body, "extra": 1})[0], 400)
+        st, reply = self._disconnect(body)
+        self.assertEqual((st, reply), (200, {"ok": True}))
+        self.assertNotIn(gone, {c["name"] for c in self.link.describe()["connections"]})
+        self.assertNotIn(gone, {c["name"] for c in self.store.connections_visible_to("alice")})
+        self.assertFalse(token_file.exists())
+        self.assertEqual(self._disconnect(body)[0], 404)
 
     def test_4_refusals(self) -> None:
         st, reply = self._begin({"person": "alice", "target": "no-such-vendor-here",
@@ -279,12 +367,17 @@ class ConnectFlowTest(unittest.TestCase):
         logs = self.log_buf.getvalue()
         desc = json.dumps(self.link.describe())
         front_db = (Path(self.tmp.name) / "front" / "front.sqlite").read_bytes()
+        relay_records = Path(self.tmp.name) / "relay" / "relay-connections.json"
+        self.assertTrue(relay_records.is_file())
+        self.assertEqual(relay_records.stat().st_mode & 0o777, 0o600)
+        records_bytes = relay_records.read_bytes()
         for s in secrets_list:
             for body in self.bodies:
                 self.assertNotIn(s.encode(), body)
             self.assertNotIn(s, logs)
             self.assertNotIn(s, desc)
             self.assertNotIn(s.encode(), front_db)
+            self.assertNotIn(s.encode(), records_bytes)
         self.assertIn("connect finished", logs)
 
 

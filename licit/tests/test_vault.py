@@ -11,9 +11,12 @@ import http.client
 import io
 import json
 import os
+import re
+import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -33,9 +36,10 @@ from connectors.fakes.github_fake import GRANTED_REPO, GitHubFake
 from connectors.fakes.linear_fake import TEAM_BLD_ID, LinearFake
 from connectors.github import GitHubConnector
 from connectors.linear import LinearConnector
-from licit.broker import AliasedConnector, ConnectorEngine
+from licit.broker import DEFAULT_FACTORIES, AliasedConnector, ConnectorEngine
 from licit.broker_admin import main as broker_admin_main
 from licit.connections import ConnectionRegistry
+from licit.link import SignedHttpLink
 from licit.paste_page import PastePage
 from licit.ports import (
     CANARY_PREFIX,
@@ -49,6 +53,7 @@ from licit.ports import (
     SlotState,
 )
 from licit.safe_file import HAVE_CRYPTO, FileSafe, FileSafeWriter, init_key_file, plant_canary
+from licit.signing import PrivateKey
 from licit.wire import b64u, b64u_decode
 
 REF = "0123456789abcdef0123456789abcdef"
@@ -378,6 +383,98 @@ class SafeFileTest(unittest.TestCase):
             writer.put("slot-x", bad_with_nl)
         self.assertNotIn(sample, str(vctx.exception))
 
+    def test_loose_modes_on_safe_dir_sealed_file_and_registry_are_refused(self) -> None:
+        # Pre-existing loose safe directory is refused.
+        self.root.mkdir(mode=0o755)
+        os.chmod(self.root, 0o755)
+        with self.assertRaises(PermissionError):
+            FileSafe(self.root, self.key_file)
+        with self.assertRaises(PermissionError):
+            FileSafeWriter(self.root, self.key_file)
+
+        # Nested newly created safe directories get 0700 all the way down.
+        nested_parent = self.base / "new-parent"
+        nested_safe = nested_parent / "safe"
+        FileSafeWriter(nested_safe, self.key_file)
+        self.assertEqual(stat.S_IMODE(nested_parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(nested_safe.stat().st_mode), 0o700)
+
+        # Loose .sealed file is refused on read and describe.
+        os.chmod(self.root, 0o700)
+        writer = FileSafeWriter(self.root, self.key_file)
+        writer.put("slot-a", _fresh_val("m"))
+        os.chmod(self.root / "slot-a.sealed", 0o644)
+        safe = FileSafe(self.root, self.key_file)
+        with self.assertRaises(Unavailable):
+            safe.read("slot-a")
+        with self.assertRaises(Unavailable):
+            safe.describe("slot-a")
+
+        # Loose connections.json and loose lock file are refused; newly created parents are 0700.
+        reg_parent = self.base / "reg-parent" / "sub"
+        reg_path = reg_parent / "connections.json"
+        reg = ConnectionRegistry(reg_path)
+        reg.add(Connection(name="github", connector="github", slot="slot-a"))
+        self.assertEqual(stat.S_IMODE((self.base / "reg-parent").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(reg_parent.stat().st_mode), 0o700)
+        os.chmod(reg_path, 0o644)
+        with self.assertRaises(PermissionError):
+            ConnectionRegistry(reg_path).all()
+        os.chmod(reg_path, 0o600)
+        lock_path = reg_parent / ".connections.json.lock"
+        os.chmod(lock_path, 0o644)
+        with self.assertRaises(PermissionError):
+            ConnectionRegistry(reg_path).add(
+                Connection(name="linear", connector="linear", slot="slot-b")
+            )
+
+    def test_describe_verifies_aead_and_list_slots_survives_corrupt_file(self) -> None:
+        writer = FileSafeWriter(self.root, self.key_file)
+        safe = FileSafe(self.root, self.key_file)
+        writer.put("good-slot", _fresh_val("ok"), owner="bob")
+        writer.put("tampered-slot", _fresh_val("tamp"), owner="alice")
+
+        # Editing envelope owner breaks AEAD verification in describe().
+        tampered_path = self.root / "tampered-slot.sealed"
+        env = json.loads(tampered_path.read_text(encoding="utf-8"))
+        env["owner"] = "bob"
+        tampered_path.write_text(json.dumps(env), encoding="utf-8")
+        with self.assertRaises(Unavailable):
+            safe.describe("tampered-slot")
+
+        # Wrong key also fails describe() instead of reporting is_set=True.
+        other_key = self.base / "other-desc.key"
+        init_key_file(other_key)
+        wrong_safe = FileSafe(self.root, other_key)
+        with self.assertRaises(Unavailable):
+            wrong_safe.describe("good-slot")
+
+        # Truncated/corrupt slot file does not crash list_slots(); reported as not set.
+        bad_path = self.root / "bad-slot.sealed"
+        bad_path.write_bytes(b"")
+        os.chmod(bad_path, 0o600)
+        slots = {s.slot: s.is_set for s in safe.list_slots()}
+        self.assertEqual(slots["good-slot"], True)
+        self.assertEqual(slots["bad-slot"], False)
+        self.assertEqual(slots["tampered-slot"], False)
+
+    def test_internal_crlf_rejected_and_0400_key_accepted(self) -> None:
+        writer = FileSafeWriter(self.root, self.key_file)
+        for bad_val in ("part1\r\npart2", "part1\npart2", "part1\rpart2"):
+            with self.assertRaises(ValueError) as ctx:
+                writer.put("slot-crlf", bad_val)
+            self.assertNotIn("part1", str(ctx.exception))
+
+        os.chmod(self.key_file, 0o400)
+        try:
+            safe = FileSafe(self.root, self.key_file)
+            writer_ro = FileSafeWriter(self.root, self.key_file)
+            sample = _fresh_val("rokey")
+            writer_ro.put("slot-ro", sample)
+            self.assertEqual(safe.read("slot-ro"), sample)
+        finally:
+            os.chmod(self.key_file, 0o600)
+
 
 class _SlowWriter:
     """SafeWriter wrapper that pauses inside put() to make races deterministic."""
@@ -439,6 +536,17 @@ class PastePageTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def _extract_csrf(self, html_body: bytes) -> str:
+        match = re.search(rb'name="csrf"\s+value="([^"]+)"', html_body)
+        self.assertIsNotNone(match, "missing hidden csrf field in paste form")
+        assert match is not None
+        return match.group(1).decode("ascii")
+
+    def _get_csrf(self, url: str) -> str:
+        st, _, body = self._raw_request(url, "GET")
+        self.assertEqual(st, 200)
+        return self._extract_csrf(body)
+
     def test_get_headers_and_post_round_trip_no_echo_no_log(self) -> None:
         sample = _fresh_val("paste")
         out_buf = io.StringIO()
@@ -446,6 +554,7 @@ class PastePageTest(unittest.TestCase):
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             page = PastePage(self.writer, slot="github-main", owner="alice")
             try:
+                self.assertEqual(page._server.server_address[0], "127.0.0.1")
                 url = page.url()
                 self.assertTrue(url.startswith("http://127.0.0.1:"))
                 self.assertIn("/k/", url)
@@ -455,14 +564,16 @@ class PastePageTest(unittest.TestCase):
                 self.assertEqual(hdrs.get("cache-control"), "no-store")
                 self.assertEqual(
                     hdrs.get("content-security-policy"),
-                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
                 )
+                self.assertEqual(hdrs.get("x-frame-options"), "DENY")
                 self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
                 self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
                 self.assertIn(b'type="password"', body)
                 self.assertNotIn(b"<script", body.lower())
+                csrf_val = self._extract_csrf(body)
 
-                form_body = urllib.parse.urlencode({"value": sample}).encode("utf-8")
+                form_body = urllib.parse.urlencode({"value": sample, "csrf": csrf_val}).encode("utf-8")
                 status, hdrs, reply = self._raw_request(
                     url,
                     "POST",
@@ -501,11 +612,12 @@ class PastePageTest(unittest.TestCase):
         page = PastePage(slow, slot="race-slot")
         try:
             url = page.url()
+            csrf_val = self._get_csrf(url)
             results: list[tuple[int, bytes]] = []
             lock = threading.Lock()
 
             def post_val(v: str) -> None:
-                body = urllib.parse.urlencode({"value": v}).encode("utf-8")
+                body = urllib.parse.urlencode({"value": v, "csrf": csrf_val}).encode("utf-8")
                 st, _, rep = self._raw_request(
                     url,
                     "POST",
@@ -623,6 +735,7 @@ class PastePageTest(unittest.TestCase):
         sample = _fresh_val("sameorigin")
         with PastePage(self.writer, slot="origin-ok") as page:
             url = page.url()
+            csrf_val = self._get_csrf(url)
             port = urllib.parse.urlsplit(url).port
             st, _, rep = self._raw_request(
                 url,
@@ -630,8 +743,9 @@ class PastePageTest(unittest.TestCase):
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded",
                     "Origin": f"http://127.0.0.1:{port}",
+                    "Sec-Fetch-Site": "same-origin",
                 },
-                body=urllib.parse.urlencode({"value": sample}).encode("utf-8"),
+                body=urllib.parse.urlencode({"value": sample, "csrf": csrf_val}).encode("utf-8"),
             )
             self.assertEqual(st, 200)
             self.assertEqual(rep.decode("utf-8"), "Saved. You can close this tab.")
@@ -648,6 +762,7 @@ class PastePageTest(unittest.TestCase):
 
         sample = _fresh_val("bindall")
         with PastePage(self.writer, slot="bind-slot", port=0, bind_all=True) as page:
+            self.assertEqual(page._server.server_address[0], "0.0.0.0")
             url = page.url()
             self.assertTrue(url.startswith("http://127.0.0.1:"))
             port = urllib.parse.urlsplit(url).port
@@ -658,17 +773,159 @@ class PastePageTest(unittest.TestCase):
                 self.assertEqual(st, 404)
 
             # Loopback Host succeeds
-            st, _, _ = self._raw_request(url, "GET", headers={"Host": f"127.0.0.1:{port}"})
+            st, _, body = self._raw_request(url, "GET", headers={"Host": f"127.0.0.1:{port}"})
             self.assertEqual(st, 200)
-            st, _, rep = self._raw_request(
+            csrf_val = self._extract_csrf(body)
+
+            # Cross-site / missing csrf / wrong content-type are refused under bind_all=True too.
+            st_bad, _, _ = self._raw_request(
                 url,
                 "POST",
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 body=urllib.parse.urlencode({"value": sample}).encode("utf-8"),
             )
+            self.assertEqual(st_bad, 404)
+
+            st, _, rep = self._raw_request(
+                url,
+                "POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=urllib.parse.urlencode({"value": sample, "csrf": csrf_val}).encode("utf-8"),
+            )
             self.assertEqual(st, 200)
             self.assertEqual(rep.decode("utf-8"), "Saved. You can close this tab.")
         self.assertEqual(self.safe.read("bind-slot"), sample)
+
+    def test_paste_page_blocks_cross_site_text_plain_non_ascii_csrf_and_framing(self) -> None:
+        with PastePage(self.writer, slot="hard-slot") as page:
+            self.assertIs(page._clock, time.monotonic)
+            url = page.url()
+            st, hdrs, body = self._raw_request(url, "GET", headers={"Sec-Fetch-Site": "none"})
+            self.assertEqual(st, 200)
+            self.assertIn("frame-ancestors 'none'", hdrs.get("content-security-policy", ""))
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+            csrf_val = self._extract_csrf(body)
+
+            # Non-ASCII path returns 404 cleanly without crashing compare_digest.
+            port = urllib.parse.urlsplit(url).port
+            assert port is not None
+            raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            try:
+                raw_sock.sendall(
+                    f"GET /k/\xff HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode(
+                        "latin-1"
+                    )
+                )
+                raw_resp = b""
+                while True:
+                    chunk = raw_sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            finally:
+                raw_sock.close()
+            self.assertTrue(raw_resp.startswith(b"HTTP/1.1 404 "), raw_resp[:80])
+
+            # Cross-site text/plain POST without Origin refused.
+            st_cs, _, _ = self._raw_request(
+                url,
+                "POST",
+                headers={"Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site"},
+                body=urllib.parse.urlencode({"value": "planted", "csrf": csrf_val}).encode("utf-8"),
+            )
+            self.assertEqual(st_cs, 404)
+
+            # text/plain even without Sec-Fetch-Site refused.
+            st_tp, _, _ = self._raw_request(
+                url,
+                "POST",
+                headers={"Content-Type": "text/plain"},
+                body=urllib.parse.urlencode({"value": "planted", "csrf": csrf_val}).encode("utf-8"),
+            )
+            self.assertEqual(st_tp, 404)
+
+            # Missing Content-Type refused.
+            st_noct, _, _ = self._raw_request(
+                url,
+                "POST",
+                body=urllib.parse.urlencode({"value": "planted", "csrf": csrf_val}).encode("utf-8"),
+            )
+            self.assertEqual(st_noct, 404)
+
+            # Sec-Fetch-Site cross-site or same-site refused even with valid csrf and form Content-Type.
+            for bad_sfs in ("cross-site", "same-site"):
+                st_sfs, _, _ = self._raw_request(
+                    url,
+                    "POST",
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Sec-Fetch-Site": bad_sfs,
+                    },
+                    body=urllib.parse.urlencode({"value": "planted", "csrf": csrf_val}).encode("utf-8"),
+                )
+                self.assertEqual(st_sfs, 404)
+
+            # Missing or wrong csrf field refused.
+            for bad_fields in (
+                {"value": "planted"},
+                {"value": "planted", "csrf": "wrong"},
+                {"value": "planted", "csrf": "\u00ff"},
+            ):
+                st_csrf, _, _ = self._raw_request(
+                    url,
+                    "POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    body=urllib.parse.urlencode(bad_fields).encode("utf-8"),
+                )
+                self.assertEqual(st_csrf, 404)
+
+            self.assertFalse(self.safe.describe("hard-slot").is_set)
+
+    def test_paste_page_enforces_total_request_deadline_on_slow_clients(self) -> None:
+        with PastePage(self.writer, slot="slow-slot", request_timeout_s=0.25) as page:
+            port = urllib.parse.urlsplit(page.url()).port
+            assert port is not None
+            # 1. Idle incomplete request line times out cleanly.
+            s1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            try:
+                t0 = time.monotonic()
+                s1.sendall(b"GET /")
+                data = s1.recv(1024)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(data, b"")
+                self.assertLess(elapsed, 1.5)
+            finally:
+                s1.close()
+
+            # 2. Trickling headers 1 byte every 0.05s still hits the total 0.25s deadline.
+            s2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            try:
+                t0 = time.monotonic()
+                s2.sendall(b"GET /k/x HTTP/1.1\r\n")
+                closed = False
+                for _ in range(25):
+                    time.sleep(0.05)
+                    try:
+                        s2.sendall(b"X")
+                    except OSError:
+                        closed = True
+                        break
+                    s2.settimeout(0.01)
+                    try:
+                        chunk = s2.recv(64)
+                        if chunk == b"":
+                            closed = True
+                            break
+                    except TimeoutError:
+                        pass
+                    except OSError:
+                        closed = True
+                        break
+                elapsed = time.monotonic() - t0
+                self.assertTrue(closed)
+                self.assertLess(elapsed, 1.5)
+            finally:
+                s2.close()
 
 
 class ConnectionsRegistryTest(unittest.TestCase):
@@ -727,6 +984,7 @@ class ConnectionsRegistryTest(unittest.TestCase):
             ):
                 bad_path = Path(tmp) / f"bad-{idx}.json"
                 bad_path.write_text(bad_text, encoding="utf-8")
+                os.chmod(bad_path, 0o600)
                 with self.assertRaises(ValueError):
                     ConnectionRegistry(bad_path)
 
@@ -867,6 +1125,18 @@ class BrokerEngineTest(unittest.TestCase):
         self.assertEqual(inner_grant.provider, "linear")
         self.assertEqual(inner_op, "linear_issue_read")
 
+        # Unaliased operation name is denied on the aliased connection.
+        unaliased_frame = _make_frame(
+            principal="bob",
+            provider="linearb",
+            operation="linear_issue_read",
+            workspace="org-tfw-pilot",
+            resources=frozenset({TEAM_BLD_ID}),
+            arguments={"identifier": "BLD-1"},
+        )
+        self.assertEqual(engine.handle(unaliased_frame), BrokerReply.denied())
+        self.assertEqual(len(seen), 1)
+
     def test_unknown_connection_unknown_op_and_effect_op_are_denied(self) -> None:
         effect_conn = _EffectConnector()
         self.writer.put("demo-slot", _fresh_val("demo"))
@@ -982,13 +1252,15 @@ class BrokerEngineTest(unittest.TestCase):
             seen_values.extend(t.used_values)
             return GitHubConnector(t)
 
-        # Wrap safe to track whether read ever returns a value
+        # Wrap safe to track whether read is ever invoked
         class _SpySafe:
             def __init__(self, inner: FileSafe) -> None:
                 self._inner = inner
+                self.read_calls: list[tuple[str, str | None]] = []
                 self.returned_values: list[str] = []
 
             def read(self, slot: str, *, owner: str | None = None) -> str:
+                self.read_calls.append((slot, owner))
                 v = self._inner.read(slot, owner=owner)
                 self.returned_values.append(v)
                 return v
@@ -999,9 +1271,14 @@ class BrokerEngineTest(unittest.TestCase):
         spy = _SpySafe(self.safe)
         engine = ConnectorEngine(self.registry, spy, factories={"github": make_gh})
         reply = engine.handle(_make_frame(principal="alice"))
-        self.assertFalse(reply.ok)
-        self.assertIn(reply.error, ("denied", "unavailable"))
+        self.assertEqual(reply, BrokerReply.denied())
+        self.assertEqual(spy.read_calls, [])
         self.assertEqual(spy.returned_values, [])
+
+        # describe() must not report an owner-mismatched slot as set.
+        desc = engine.describe()
+        by_name = {c["name"]: c for c in desc["connections"]}
+        self.assertFalse(by_name["github"]["slot_set"])
 
         # Direct safe.read with owner=None also refuses with Unavailable
         with self.assertRaises(Unavailable):
@@ -1034,16 +1311,20 @@ class BrokerEngineTest(unittest.TestCase):
 
         engine = ConnectorEngine(self.registry, self.safe, factories={"github": make_gh})
 
-        # Out-of-ceiling repository is denied and connector is never called
-        bad_repo_reply = engine.handle(
-            _make_frame(
-                workspace="acme",
-                resources=frozenset({"acme/other-repo"}),
-                arguments={"repo": "acme/other-repo"},
+        # Out-of-ceiling repository (including partial overlap) is denied and connector is never called
+        for bad_resources in (
+            frozenset({"acme/other-repo"}),
+            frozenset({GRANTED_REPO, "acme/other-repo"}),
+        ):
+            bad_repo_reply = engine.handle(
+                _make_frame(
+                    workspace="acme",
+                    resources=bad_resources,
+                    arguments={"repo": "acme/other-repo"},
+                )
             )
-        )
-        self.assertEqual(bad_repo_reply, BrokerReply.denied())
-        self.assertFalse(connector_called)
+            self.assertEqual(bad_repo_reply, BrokerReply.denied())
+            self.assertFalse(connector_called)
 
         # Out-of-ceiling workspace is denied and connector is never called
         bad_ws_reply = engine.handle(
@@ -1108,6 +1389,122 @@ class BrokerEngineTest(unittest.TestCase):
         # effect=True operations are excluded from describe
         demo_ops = {op["name"] for op in by_name["demo"]["operations"]}
         self.assertEqual(demo_ops, {"demo_read"})
+
+    def test_requires_any_enforced_by_broker_engine_and_alias(self) -> None:
+        self.writer.put("svc-slot", _fresh_val("svc"))
+        self.registry.add(
+            Connection(
+                name="svcalias",
+                connector="svc",
+                slot="svc-slot",
+                workspace="org1",
+                allowed_resources=frozenset({"public-team", "billing-admin"}),
+            )
+        )
+        called = False
+        safe_reads: list[str] = []
+
+        class _SpySafe:
+            def __init__(self, inner: FileSafe) -> None:
+                self._inner = inner
+
+            def read(self, slot: str, *, owner: str | None = None) -> str:
+                safe_reads.append(slot)
+                return self._inner.read(slot, owner=owner)
+
+            def describe(self, slot: str) -> SlotState:
+                return self._inner.describe(slot)
+
+        class _Svc(Connector):
+            provider = "svc"
+
+            def __init__(self, cred) -> None:
+                super().__init__(None)
+                self._cred = cred
+
+            def operations(self):
+                return {
+                    "svc_admin_read": Operation(
+                        name="svc_admin_read",
+                        description="Requires billing-admin.",
+                        input_schema={"type": "object", "properties": {}},
+                        effect=False,
+                        requires_any=frozenset({"billing-admin"}),
+                    )
+                }
+
+            def run(self, grant, operation, arguments):
+                nonlocal called
+                called = True
+                _ = self._cred()
+                return {"ok": True}
+
+        engine = ConnectorEngine(
+            self.registry, _SpySafe(self.safe), factories={"svc": lambda c: _Svc(c)}
+        )
+
+        # describe() keeps reporting requires_any.
+        desc = engine.describe()
+        by_name = {c["name"]: c for c in desc["connections"]}
+        self.assertEqual(by_name["svcalias"]["operations"][0]["requires_any"], ["billing-admin"])
+
+        # Missing required resource is denied before reading key or calling connector.
+        denied_frame = _make_frame(
+            provider="svcalias",
+            operation="svcalias_admin_read",
+            workspace="org1",
+            resources=frozenset({"public-team"}),
+            arguments={},
+        )
+        self.assertEqual(engine.handle(denied_frame), BrokerReply.denied())
+        self.assertFalse(called)
+        self.assertEqual(safe_reads, [])
+
+        # AliasedConnector.call directly enforces requires_any as well.
+        aliased = AliasedConnector("svcalias", _Svc(lambda: "x"))
+        with self.assertRaises(Denied):
+            aliased.call(denied_frame.grant, "svcalias_admin_read", {})
+        self.assertFalse(called)
+
+        # Grant holding the required resource succeeds.
+        ok_frame = _make_frame(
+            provider="svcalias",
+            operation="svcalias_admin_read",
+            workspace="org1",
+            resources=frozenset({"billing-admin"}),
+            arguments={},
+        )
+        self.assertEqual(engine.handle(ok_frame), BrokerReply(ok=True, result={"ok": True}))
+        self.assertTrue(called)
+        self.assertEqual(safe_reads, ["svc-slot"])
+
+    def test_default_connector_timeout_fits_inside_default_link_timeout(self) -> None:
+        from licit.broker import _DeadlineTransport
+
+        gh = DEFAULT_FACTORIES["github"](lambda: "x")
+        lin = DEFAULT_FACTORIES["linear"](lambda: "x")
+        link = SignedHttpLink("https://broker.example", PrivateKey.generate(), audience="broker")
+        self.assertLess(gh.transport.timeout, link._timeout_s)
+        self.assertLess(lin.transport.timeout, link._timeout_s)
+
+        # Multi-send calls share one total monotonic budget.
+        class _SlowInner(Transport):
+            def __init__(self) -> None:
+                self.timeout = 10.0
+                self.seen_timeouts: list[float] = []
+
+            def send(self, method, path, *, query=None, body=None, headers=None):
+                self.seen_timeouts.append(float(self.timeout))
+                time.sleep(0.06)
+                return 200, {}
+
+        inner = _SlowInner()
+        capped = _DeadlineTransport(inner, budget_s=0.1)
+        capped.send("GET", "/p1")
+        capped.send("GET", "/p2")
+        with self.assertRaises(Unavailable):
+            capped.send("GET", "/p3")
+        self.assertLess(inner.seen_timeouts[1], inner.seen_timeouts[0])
 
 
 @unittest.skipUnless(HAVE_CRYPTO, "needs the pinned cryptography package")
@@ -1294,7 +1691,20 @@ class BrokerAdminTest(unittest.TestCase):
             parsed = urllib.parse.urlsplit(captured_url[0])
             conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=5)
             try:
-                body = urllib.parse.urlencode({"value": sample}).encode("utf-8")
+                conn.request("GET", parsed.path)
+                get_resp = conn.getresponse()
+                form_html = get_resp.read()
+                self.assertEqual(get_resp.status, 200)
+                match = re.search(rb'name="csrf"\s+value="([^"]+)"', form_html)
+                self.assertIsNotNone(match)
+                assert match is not None
+                csrf_val = match.group(1).decode("ascii")
+            finally:
+                conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=5)
+            try:
+                body = urllib.parse.urlencode({"value": sample, "csrf": csrf_val}).encode("utf-8")
                 conn.request(
                     "POST",
                     parsed.path,
@@ -1353,6 +1763,131 @@ class BrokerAdminTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("127.0.0.1", err.getvalue())
             self.assertIn("http://127.0.0.1:", out.getvalue())
+
+    def test_init_symlinks_0700_parents_and_paste_canary_owner_and_corrupt_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. init refuses symlinked --data without modifying target mode.
+            real_target = base / "real-target"
+            real_target.mkdir(mode=0o755)
+            os.chmod(real_target, 0o755)
+            link_data = base / "link-data"
+            link_data.symlink_to(real_target)
+            rc = broker_admin_main(
+                ["--data", str(link_data), "--key-file", str(base / "k1.key"), "init"],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(stat.S_IMODE(real_target.stat().st_mode), 0o755)
+
+            # 2. init creates missing key_file parent with 0700.
+            data_dir = base / "vault"
+            key_parent = base / "keys-nested" / "sub"
+            key_file = key_parent / "broker.key"
+            rc = broker_admin_main(
+                ["--data", str(data_dir), "--key-file", str(key_file), "init"],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE((base / "keys-nested").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(key_parent.stat().st_mode), 0o700)
+
+            # 3. conn add before init creates --data with 0700.
+            early_data = base / "early-data"
+            rc = broker_admin_main(
+                [
+                    "--data",
+                    str(early_data),
+                    "--key-file",
+                    str(key_file),
+                    "conn",
+                    "add",
+                    "--name",
+                    "gh",
+                    "--connector",
+                    "github",
+                    "--slot",
+                    "gh-slot",
+                ],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(early_data.stat().st_mode), 0o700)
+
+            # 4. slot paste refuses CANARY_SLOT and owner mismatch against connections.json.
+            rc = broker_admin_main(
+                [
+                    "--data",
+                    str(data_dir),
+                    "--key-file",
+                    str(key_file),
+                    "conn",
+                    "add",
+                    "--name",
+                    "linbob",
+                    "--connector",
+                    "linear",
+                    "--slot",
+                    "lin-bob",
+                    "--owner",
+                    "bob",
+                ],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            rc_canary = broker_admin_main(
+                [
+                    "--data",
+                    str(data_dir),
+                    "--key-file",
+                    str(key_file),
+                    "slot",
+                    "paste",
+                    "--slot",
+                    CANARY_SLOT,
+                    "--ttl",
+                    "0.1",
+                ],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_canary, 1)
+
+            rc_mismatch = broker_admin_main(
+                [
+                    "--data",
+                    str(data_dir),
+                    "--key-file",
+                    str(key_file),
+                    "slot",
+                    "paste",
+                    "--slot",
+                    "lin-bob",
+                    "--ttl",
+                    "0.1",
+                ],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_mismatch, 1)
+
+            # 5. slot list survives a corrupt .sealed file without traceback.
+            corrupt = data_dir / "safe" / "broken-slot.sealed"
+            corrupt.write_bytes(b"")
+            os.chmod(corrupt, 0o600)
+            list_out = io.StringIO()
+            list_err = io.StringIO()
+            rc_list = broker_admin_main(
+                ["--data", str(data_dir), "--key-file", str(key_file), "slot", "list"],
+                stdout=list_out,
+                stderr=list_err,
+            )
+            self.assertEqual(rc_list, 0, list_err.getvalue())
+            self.assertIn("broken-slot\tset=False", list_out.getvalue())
 
 
 if __name__ == "__main__":

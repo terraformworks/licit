@@ -161,7 +161,7 @@ class SignedHttpLink:
         key: PrivateKey,
         *,
         audience: str,
-        timeout_s: float = 10.0,
+        timeout_s: float = 25.0,
         allow_plain_http: bool = False,
         clock: Callable[[], float] = time.time,
         max_reply_bytes: int = DEFAULT_MAX_REPLY_BYTES,
@@ -199,8 +199,9 @@ class SignedHttpLink:
         self._ssl_context = ssl.create_default_context() if scheme == "https" else None
 
     def __repr__(self) -> str:
+        host_part = f"[{self._host}]" if ":" in self._host else self._host
         port_part = f":{self._port}" if self._port is not None else ""
-        return f"SignedHttpLink(url='{self._scheme}://{self._host}{port_part}{self._path}', audience={self._audience!r})"
+        return f"SignedHttpLink(url='{self._scheme}://{host_part}{port_part}{self._path}', audience={self._audience!r})"
 
     def _post(self, body: bytes) -> tuple[int, bytes]:
         deadline = time.monotonic() + self._timeout_s

@@ -5,12 +5,14 @@
     {
       "name": "linear",
       "domain": "linear.app",
-      "mcp_url": "https://mcp.linear.app/mcp"
+      "mcp_url": "https://mcp.linear.app/mcp",
+      "scopes": ["read"]
     },
     {
       "name": "notion",
       "domain": "notion.com",
-      "mcp_url": "https://mcp.notion.com/mcp"
+      "mcp_url": "https://mcp.notion.com/mcp",
+      "scopes": ["default"]
     }
   ]
 }

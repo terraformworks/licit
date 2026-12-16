@@ -12,14 +12,45 @@
 #
 # Optional: your Licit address, used in the next-steps text, either as the first
 # argument (`curl -fsSL <address>/install.sh | sh -s -- <address>`) or in LICIT_ORIGIN.
+# It must be https://host[:port] (or http://127.0.0.1 / http://localhost for a local
+# Licit). Anything else is refused.
+#
+# Every value this script writes into ~/.local/bin/licit is single-quoted, so a folder
+# name with quotes or shell characters is only ever text, never a command.
 
 set -eu
 
-ORIGIN="${1:-${LICIT_ORIGIN:-<your Licit address>}}"
+say() { printf '%s\n' "$*"; }
+
+NL='
+'
+CR=$(printf '\r')
+
+# has_ctl VALUE: true when VALUE holds a newline or carriage return.
+has_ctl() {
+  case "$1" in
+    *"$NL"* | *"$CR"*) return 0 ;;
+  esac
+  return 1
+}
+
+# quote VALUE: VALUE as one single-quoted shell word ('it'\''s' style).
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+ORIGIN="${1:-${LICIT_ORIGIN:-}}"
+if [ -n "$ORIGIN" ]; then
+  if has_ctl "$ORIGIN" || ! printf '%s' "$ORIGIN" | grep -Eq '^(https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|http://(127\.0\.0\.1|localhost))(:[0-9]{1,5})?/?$'; then
+    say "That Licit address is not valid. Use https://your-licit-address (no path). Nothing was installed."
+    exit 2
+  fi
+  ORIGIN="${ORIGIN%/}"
+else
+  ORIGIN="<your Licit address>"
+fi
 BIN_DIR="${HOME}/.local/bin"
 TARGET="${BIN_DIR}/licit"
-
-say() { printf '%s\n' "$*"; }
 
 REPO_URL="https://github.com/terraformworks/licit"
 SRC="${LICIT_SRC:-}"
@@ -49,6 +80,10 @@ if [ ! -f "$SRC/licit/cli.py" ]; then
 fi
 
 SRC=$(cd "$SRC" && pwd)
+if has_ctl "$SRC"; then
+  say "The Licit code folder's name has a line break in it. Move it, then try again. Nothing was installed."
+  exit 1
+fi
 
 RUNNER=""
 if command -v uv >/dev/null 2>&1; then
@@ -66,6 +101,10 @@ else
   done
 fi
 
+if [ -n "$RUNNER" ] && has_ctl "$RUNNER"; then
+  RUNNER=""
+fi
+
 if [ -z "$RUNNER" ]; then
   say "Licit needs either uv (https://docs.astral.sh/uv/) or Python 3.11 or newer"
   say "with the 'cryptography' package. Neither was found. Nothing was installed."
@@ -76,14 +115,14 @@ mkdir -p "$BIN_DIR"
 TMP="${TARGET}.tmp.$$"
 {
   printf '#!/bin/sh\n'
-  printf '# Written by the Licit installer. Runs the licit command from %s\n' "$SRC"
-  printf 'LICIT_SRC=%s\n' "'$SRC'"
+  printf '# Written by the Licit installer. Runs the licit command from the folder in LICIT_SRC.\n'
+  printf 'LICIT_SRC=%s\n' "$(quote "$SRC")"
   printf '[ -f "$LICIT_SRC/licit/cli.py" ] || { echo "licit: code folder $LICIT_SRC is missing" >&2; exit 5; }\n'
   printf 'export PYTHONPATH="$LICIT_SRC${PYTHONPATH:+:$PYTHONPATH}"\n'
   if [ "$RUNNER" = "uv" ]; then
     printf 'exec uv run --quiet --no-project --with cryptography==51.0.1 python -m licit.cli "$@"\n'
   else
-    printf 'exec %s -m licit.cli "$@"\n' "'$RUNNER'"
+    printf 'exec %s -m licit.cli "$@"\n' "$(quote "$RUNNER")"
   fi
 } > "$TMP"
 chmod 755 "$TMP"

@@ -8,10 +8,20 @@ or keys.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from connectors.base import Connector, Denied, Grant, Invalid, Operation, Unavailable
+from connectors.base import (
+    Connector,
+    Denied,
+    Grant,
+    Invalid,
+    Operation,
+    Transport,
+    Unavailable,
+    granted_operation,
+)
 from connectors.github import GitHubConnector
 from connectors.linear import LinearConnector
 
@@ -20,15 +30,61 @@ from .ports import AdmittedFrame, BrokerReply, Connection, Safe, valid_connectio
 
 CredentialFn = Callable[[], str]
 ConnectorFactory = Callable[[CredentialFn], Connector]
+DEFAULT_CONNECTOR_TIMEOUT_S = 18.0
+
+
+class _DeadlineTransport(Transport):
+    """Caps total wall-clock time across all upstream sends in one call."""
+
+    def __init__(self, inner: Transport, *, budget_s: float) -> None:
+        if isinstance(budget_s, bool) or not isinstance(budget_s, (int, float)) or budget_s <= 0:
+            raise ValueError("budget_s must be positive")
+        self._inner = inner
+        self.timeout = float(budget_s)
+        self._deadline: float | None = None
+
+    def send(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict[str, Any] | None = None,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        now = time.monotonic()
+        if self._deadline is None:
+            self._deadline = now + self.timeout
+        remaining = self._deadline - now
+        if remaining <= 0:
+            raise Unavailable("Unavailable")
+        has_timeout = hasattr(self._inner, "timeout")
+        prev = getattr(self._inner, "timeout", None) if has_timeout else None
+        if has_timeout:
+            if isinstance(prev, (int, float)) and not isinstance(prev, bool) and prev > 0:
+                self._inner.timeout = min(float(prev), remaining)
+            else:
+                self._inner.timeout = remaining
+        try:
+            return self._inner.send(method, path, query=query, body=body, headers=headers)
+        finally:
+            if has_timeout:
+                self._inner.timeout = prev
 
 
 def _default_github(credential: CredentialFn) -> Connector:
-    return GitHubConnector.live(credential=credential)
+    conn = GitHubConnector.live(credential=credential, timeout=DEFAULT_CONNECTOR_TIMEOUT_S)
+    conn.transport = _DeadlineTransport(conn.transport, budget_s=DEFAULT_CONNECTOR_TIMEOUT_S)
+    return conn
 
 
 def _default_linear(credential: CredentialFn) -> Connector:
     # Personal API keys on Linear use no Bearer prefix (`aws/broker_handler.py`).
-    return LinearConnector.live(credential=credential, scheme="")
+    conn = LinearConnector.live(
+        credential=credential, scheme="", timeout=DEFAULT_CONNECTOR_TIMEOUT_S
+    )
+    conn.transport = _DeadlineTransport(conn.transport, budget_s=DEFAULT_CONNECTOR_TIMEOUT_S)
+    return conn
 
 
 DEFAULT_FACTORIES: dict[str, ConnectorFactory] = {
@@ -95,6 +151,8 @@ class AliasedConnector(Connector):
             workspace=grant.workspace,
             resources=grant.resources,
         )
+        if not granted_operation(inner_op, inner_grant):
+            raise Denied()
         return self._inner.call(inner_grant, inner_op_name, arguments)
 
     def run(self, grant: Grant, operation: Operation, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -182,7 +240,7 @@ class ConnectorEngine:
             op_spec = connector.operations().get(frame.operation)
         except Exception:  # noqa: BLE001
             return BrokerReply.unavailable("Unavailable", reason="broker_fault")
-        if op_spec is None or op_spec.effect:
+        if op_spec is None or op_spec.effect or not granted_operation(op_spec, frame.grant):
             return BrokerReply.denied()
 
         try:
@@ -214,7 +272,8 @@ class ConnectorEngine:
         described: list[dict[str, Any]] = []
         for conn in self._registry.all():
             try:
-                slot_set = bool(self._safe.describe(conn.slot).is_set)
+                state = self._safe.describe(conn.slot)
+                slot_set = bool(state.is_set and state.owner == conn.owner)
             except Unavailable:
                 slot_set = False
 

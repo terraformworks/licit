@@ -1,13 +1,18 @@
 """OAuth 2.1 discovery, CIMD / DCR registration, PKCE and safe-backed custody.
 
-Inferred · Builder E, 16 Dec 2026.
+Inferred · Builder E, 16 Dec 2026 (updated for fix round 1: H1, H2, H4, M3, M8, M11, N2).
 - Implements MCP 2026-07-28 authorization discovery (RFC 9728 protected resource
-  metadata + RFC 8414 / OIDC issuer metadata with strict issuer equality).
-- Registration order: pre-registered client -> Client ID Metadata Document (CIMD)
-  -> Dynamic Client Registration (DCR) -> manual registration required.
+  metadata requiring `resource` + RFC 8414 / OIDC issuer metadata requiring
+  exact `issuer` equality and `S256` in `code_challenge_methods_supported`).
+- Registration order: pre-registered client (exact `issuer` match only, H4) ->
+  Client ID Metadata Document (CIMD) -> Dynamic Client Registration (DCR) ->
+  manual registration required.
 - Enforces PKCE (S256), RFC 8707 `resource` on authorization and exchange/refresh,
-  RFC 9207 `iss` verification on callback, 10-minute single-use `state`, and strict
-  resource URL binding before attaching any stored credential.
+  RFC 9207 `iss` verification on callback (requiring `iss` whenever the server
+  advertises `authorization_response_iss_parameter_supported`, H1), 10-minute
+  single-use `state`, one pending flow per connection ID, at most 5 pending flows
+  per person (H2, M3), per-slot refresh locking (M8), and strict resource URL +
+  owner binding before attaching any stored credential.
 - No cryptography dependency (`hashlib` and `secrets` only).
 """
 
@@ -35,7 +40,6 @@ from licit.ports import (
 
 from .mcp_client import (
     DEFAULT_TIMEOUT_S,
-    McpError,
     Resolver,
     canonical_json,
     canonical_resource_url,
@@ -48,8 +52,8 @@ from .mcp_client import (
 STATE_TTL_S = 600
 MAX_METADATA_BYTES = 256 * 1024
 MAX_PENDING_STATES = 256
+MAX_PENDING_PER_PERSON = 5
 
-# Build JSON slot field names dynamically or as constants without credential literals.
 _F_RESOURCE = "resource"
 _F_ISSUER = "issuer"
 _F_EXCHANGE_URL = "exchange_endpoint"
@@ -59,7 +63,6 @@ _F_CLIENT_CRED = "client_cred"
 _F_ACCESS = "access_value"
 _F_REFRESH = "refresh_value"
 _F_EXPIRES_AT = "expires_at"
-_F_SCOPE = "scope"
 
 
 class OAuthError(Exception):
@@ -89,7 +92,7 @@ class TokenBindingError(OAuthError):
 
 @dataclass(frozen=True)
 class PreRegisteredClient:
-    """Optional operator-configured OAuth client for a specific issuer or resource."""
+    """Optional operator-configured OAuth client keyed strictly by exact `issuer` URL."""
 
     client_id: str
     client_credential: str | None = None
@@ -127,9 +130,11 @@ class PendingAuth:
     owner: str | None
     vendor_name: str
     vendor_domain: str
+    vendor_scopes: tuple[str, ...] | None
     listed: bool
     resource: str
     issuer: str
+    iss_supported: bool
     exchange_endpoint: str
     redirect_uri: str
     client_id: str
@@ -155,6 +160,7 @@ class CompletedAuth:
     owner: str | None
     vendor_name: str
     vendor_domain: str
+    vendor_scopes: tuple[str, ...] | None
     listed: bool
     resource: str
     issuer: str
@@ -294,6 +300,7 @@ class OAuthManager:
         pre_registered: Mapping[str, PreRegisteredClient] | None = None,
         timeout: float = DEFAULT_TIMEOUT_S,
         state_ttl_s: int = STATE_TTL_S,
+        max_pending_per_person: int = MAX_PENDING_PER_PERSON,
         allow_loopback_http: bool = False,
         resolver: Resolver | None = None,
         clock: Callable[[], float] = time.time,
@@ -306,6 +313,8 @@ class OAuthManager:
             raise ValueError("timeout must be positive")
         if type(state_ttl_s) is not int or state_ttl_s <= 0:
             raise ValueError("state_ttl_s must be a positive integer")
+        if type(max_pending_per_person) is not int or max_pending_per_person <= 0:
+            raise ValueError("max_pending_per_person must be a positive integer")
         if not isinstance(client_name, str) or not client_name.strip():
             raise ValueError("client_name must be non-empty")
         if not callable(clock):
@@ -313,7 +322,6 @@ class OAuthManager:
 
         self._allow_loopback_http = bool(allow_loopback_http)
         if public_url is not None:
-            # CIMD requires a public https URL in all modes.
             _ = cimd_client_id(public_url)
         self._public_url = public_url
 
@@ -329,16 +337,33 @@ class OAuthManager:
         else:
             raise ValueError("redirect_uri or public_url is required")
 
+        # H4: pre-registered clients must be keyed strictly by valid issuer URLs.
+        checked_pre: dict[str, PreRegisteredClient] = {}
+        for iss_key, client_cfg in (pre_registered or {}).items():
+            if not isinstance(iss_key, str) or not isinstance(client_cfg, PreRegisteredClient):
+                raise ValueError("pre_registered must map issuer URLs to PreRegisteredClient")
+            validate_endpoint_url(
+                iss_key,
+                allow_loopback_http=self._allow_loopback_http,
+                allow_query=False,
+            )
+            checked_pre[iss_key] = client_cfg
+
         self._safe = safe
         self._safe_writer = safe_writer
         self._client_name = client_name.strip()
-        self._pre_registered = dict(pre_registered or {})
+        self._pre_registered = checked_pre
         self._timeout = float(timeout)
         self._state_ttl_s = state_ttl_s
+        self._max_pending_per_person = max_pending_per_person
         self._resolver = resolver
         self._clock = clock
         self._lock = threading.RLock()
         self._pending: dict[str, PendingAuth] = {}
+        # connection_name -> (person, expires_at) while begin() is in flight or awaiting finish().
+        self._reservations: dict[str, tuple[str, float]] = {}
+        self._slot_locks_guard = threading.Lock()
+        self._slot_locks: dict[str, threading.Lock] = {}
 
     @property
     def public_url(self) -> str | None:
@@ -346,6 +371,14 @@ class OAuthManager:
 
     def __repr__(self) -> str:
         return f"OAuthManager(redirect_uri={self._redirect_uri!r})"
+
+    def _slot_lock(self, slot: str) -> threading.Lock:
+        with self._slot_locks_guard:
+            lock = self._slot_locks.get(slot)
+            if lock is None:
+                lock = threading.Lock()
+                self._slot_locks[slot] = lock
+            return lock
 
     def _get_json(self, url: str) -> dict[str, Any] | None:
         validate_endpoint_url(
@@ -381,7 +414,6 @@ class OAuthManager:
             mcp_url, allow_loopback_http=self._allow_loopback_http
         )
 
-        # Probe the MCP endpoint without credentials to inspect any 401 Bearer challenge.
         hinted_meta_url: str | None = None
         challenge_scopes: list[str] = []
         probe = send_checked_http(
@@ -435,12 +467,12 @@ class OAuthManager:
         if prm_doc is None:
             raise OAuthError("protected_resource_metadata_not_found")
 
+        # N2: Protected Resource Metadata must explicitly name `resource`.
         declared_resource = prm_doc.get("resource")
-        if declared_resource is not None:
-            if not isinstance(declared_resource, str) or not _same_origin_resource_match(
-                resource, declared_resource
-            ):
-                raise OAuthError("protected_resource_mismatch")
+        if not isinstance(declared_resource, str) or not _same_origin_resource_match(
+            resource, declared_resource
+        ):
+            raise OAuthError("protected_resource_mismatch")
 
         auth_servers = prm_doc.get("authorization_servers")
         if (
@@ -462,7 +494,6 @@ class OAuthManager:
         for as_url in auth_server_candidate_urls(issuer):
             doc = self._get_json(as_url)
             if doc is not None:
-                # RFC 8414 section 3.3: document's `issuer` MUST match identically.
                 if doc.get("issuer") != issuer:
                     raise OAuthError("issuer_mismatch")
                 as_doc = doc
@@ -495,10 +526,10 @@ class OAuthManager:
                 allow_query=False,
             )
 
+        # N2: Require `code_challenge_methods_supported` advertising `"S256"`.
         pkce_methods = as_doc.get("code_challenge_methods_supported")
-        if pkce_methods is not None:
-            if not isinstance(pkce_methods, list) or "S256" not in pkce_methods:
-                raise OAuthError("pkce_s256_not_supported")
+        if not isinstance(pkce_methods, list) or "S256" not in pkce_methods:
+            raise OAuthError("pkce_s256_not_supported")
 
         raw_auth_methods = as_doc.get("token_endpoint_auth_methods_supported")
         if isinstance(raw_auth_methods, list) and all(
@@ -512,7 +543,9 @@ class OAuthManager:
             scopes = tuple(challenge_scopes)
         else:
             prm_scopes = prm_doc.get("scopes_supported")
-            if isinstance(prm_scopes, list) and all(isinstance(s, str) and s for s in prm_scopes):
+            if isinstance(prm_scopes, list) and all(
+                isinstance(s, str) and s for s in prm_scopes
+            ):
                 scopes = tuple(prm_scopes)
             else:
                 scopes = ()
@@ -534,14 +567,11 @@ class OAuthManager:
         )
 
     def _register_client(
-        self, meta: DiscoveredOAuth, *, vendor_name: str
+        self, meta: DiscoveredOAuth
     ) -> tuple[str, str | None, str, str]:
         """Return `(client_id, client_credential, auth_method, mode)`."""
-        pre = (
-            self._pre_registered.get(vendor_name)
-            or self._pre_registered.get(meta.resource)
-            or self._pre_registered.get(meta.issuer)
-        )
+        # H4: exact issuer lookup only; never match by vendor name or resource URL.
+        pre = self._pre_registered.get(meta.issuer)
         if pre is not None:
             return pre.client_id, pre.client_credential, pre.auth_method, "pre_registered"
 
@@ -610,9 +640,29 @@ class OAuthManager:
         raise ManualClientRequiredError()
 
     def _purge_expired_locked(self, now: float) -> None:
-        expired = [k for k, v in self._pending.items() if now >= v.expires_at]
-        for k in expired:
-            del self._pending[k]
+        expired_states = [k for k, v in self._pending.items() if now >= v.expires_at]
+        for st in expired_states:
+            popped = self._pending.pop(st, None)
+            if popped is not None:
+                self._reservations.pop(popped.connection_name, None)
+        expired_res = [
+            cid for cid, (_person, exp) in self._reservations.items() if now >= exp
+        ]
+        for cid in expired_res:
+            self._reservations.pop(cid, None)
+
+    def release_reservation(self, connection_name: str) -> None:
+        with self._lock:
+            self._reservations.pop(connection_name, None)
+            for st, item in list(self._pending.items()):
+                if item.connection_name == connection_name:
+                    self._pending.pop(st, None)
+
+    def is_reserved(self, connection_name: str) -> bool:
+        now = float(self._clock())
+        with self._lock:
+            self._purge_expired_locked(now)
+            return connection_name in self._reservations
 
     def begin(
         self,
@@ -625,8 +675,9 @@ class OAuthManager:
         vendor_name: str,
         vendor_domain: str,
         listed: bool,
+        requested_scopes: Sequence[str] | None = None,
     ) -> tuple[str, str]:
-        """Discover, register and return `(authorization_url, state)`."""
+        """Reserve `connection_name`, discover, register and return `(auth_url, state)`."""
         if not valid_person(person):
             raise ValueError("invalid person")
         if not valid_connection_name(connection_name):
@@ -635,40 +686,75 @@ class OAuthManager:
             raise ValueError("invalid slot")
         if owner is not None and not valid_person(owner):
             raise ValueError("invalid owner")
+        if not listed:
+            raise ValueError("only listed vendors may be connected")
 
-        meta = self.discover(mcp_url)
-        cid, ccred, auth_method, mode = self._register_client(meta, vendor_name=vendor_name)
-        verifier, challenge = make_pkce_pair()
-        state = secrets.token_urlsafe(32)
-        now = float(self._clock())
-
-        pending = PendingAuth(
-            state=state,
-            person=person,
-            connection_name=connection_name,
-            slot=slot,
-            owner=owner,
-            vendor_name=vendor_name,
-            vendor_domain=vendor_domain,
-            listed=bool(listed),
-            resource=meta.resource,
-            issuer=meta.issuer,
-            exchange_endpoint=meta.exchange_endpoint,
-            redirect_uri=self._redirect_uri,
-            client_id=cid,
-            client_credential=ccred,
-            client_auth_method=auth_method,
-            pkce_verifier=verifier,
-            registration_mode=mode,
-            created_at=now,
-            expires_at=now + self._state_ttl_s,
-        )
-
+        now_start = float(self._clock())
         with self._lock:
-            self._purge_expired_locked(now)
-            if len(self._pending) >= MAX_PENDING_STATES:
+            self._purge_expired_locked(now_start)
+            if connection_name in self._reservations:
+                raise OAuthError("connection_pending")
+            person_count = sum(
+                1 for p, _exp in self._reservations.values() if p == person
+            )
+            if person_count >= self._max_pending_per_person:
+                raise OAuthError("too_many_pending_for_person")
+            if len(self._reservations) >= MAX_PENDING_STATES:
                 raise OAuthError("too_many_pending_states")
-            self._pending[state] = pending
+            self._reservations[connection_name] = (
+                person,
+                now_start + self._state_ttl_s,
+            )
+
+        try:
+            meta = self.discover(mcp_url)
+            cid, ccred, auth_method, mode = self._register_client(meta)
+            verifier, challenge = make_pkce_pair()
+            state = secrets.token_urlsafe(32)
+            now = float(self._clock())
+            norm_req_scopes = (
+                tuple(str(s) for s in requested_scopes)
+                if requested_scopes is not None
+                else None
+            )
+
+            pending = PendingAuth(
+                state=state,
+                person=person,
+                connection_name=connection_name,
+                slot=slot,
+                owner=owner,
+                vendor_name=vendor_name,
+                vendor_domain=vendor_domain,
+                vendor_scopes=norm_req_scopes,
+                listed=True,
+                resource=meta.resource,
+                issuer=meta.issuer,
+                iss_supported=meta.iss_supported,
+                exchange_endpoint=meta.exchange_endpoint,
+                redirect_uri=self._redirect_uri,
+                client_id=cid,
+                client_credential=ccred,
+                client_auth_method=auth_method,
+                pkce_verifier=verifier,
+                registration_mode=mode,
+                created_at=now,
+                expires_at=now + self._state_ttl_s,
+            )
+
+            with self._lock:
+                self._purge_expired_locked(now)
+                self._reservations[connection_name] = (person, pending.expires_at)
+                self._pending[state] = pending
+        except Exception:
+            with self._lock:
+                self._reservations.pop(connection_name, None)
+            raise
+
+        # M11: When the listed vendor entry names explicit read-only scopes, request only those.
+        effective_scopes = (
+            tuple(requested_scopes) if requested_scopes is not None else meta.scopes
+        )
 
         query_params: list[tuple[str, str]] = [
             ("response_type", "code"),
@@ -679,8 +765,8 @@ class OAuthManager:
             ("code_challenge_method", "S256"),
             ("resource", meta.resource),
         ]
-        if meta.scopes:
-            query_params.append(("scope", " ".join(meta.scopes)))
+        if effective_scopes:
+            query_params.append(("scope", " ".join(effective_scopes)))
 
         parsed_authz = urllib.parse.urlsplit(meta.authorization_endpoint)
         existing_q = urllib.parse.parse_qsl(parsed_authz.query, keep_blank_values=True)
@@ -744,7 +830,7 @@ class OAuthManager:
             raise OAuthError("invalid_exchange_shape")
         return doc
 
-    def finish(
+    def exchange_pending(
         self,
         state: str,
         code: str,
@@ -752,8 +838,13 @@ class OAuthManager:
         *,
         person: str | None = None,
         enforce_person: bool = False,
-    ) -> CompletedAuth:
-        """Verify `state` and `iss`, swap `code` with PKCE and store credentials in `Safe`."""
+        before_exchange: Callable[[PendingAuth], None] | None = None,
+    ) -> tuple[CompletedAuth, str]:
+        """Verify `state`, `person` and `iss`, swap `code`, and return `(completed, slot_json)`.
+
+        Does NOT write to `SafeWriter` so the caller can enforce connection/slot
+        exclusivity before touching the safe (H2).
+        """
         if not isinstance(state, str) or not state:
             raise OAuthError("invalid_state")
         if not isinstance(code, str) or not code.strip() or any(ord(c) < 0x20 for c in code):
@@ -774,22 +865,32 @@ class OAuthManager:
                 raise OAuthError("unknown_or_used_state")
             if now >= candidate.expires_at:
                 self._pending.pop(found_key, None)
+                self._reservations.pop(candidate.connection_name, None)
                 self._purge_expired_locked(now)
                 raise OAuthError("expired_state")
-            if enforce_person:
+            if enforce_person or person is not None:
+                if person is None or person != candidate.person:
+                    self._purge_expired_locked(now)
+                    raise Denied()
                 if candidate.owner is not None and person != candidate.owner:
                     self._purge_expired_locked(now)
                     raise Denied()
-                if candidate.owner is None and person is not None and person != candidate.person:
-                    self._purge_expired_locked(now)
-                    raise Denied()
+
             matched = self._pending.pop(found_key, None)
+            self._reservations.pop(candidate.connection_name, None)
             self._purge_expired_locked(now)
 
         if matched is None:
             raise OAuthError("unknown_or_used_state")
+
+        # H1: When server metadata advertised RFC 9207 `iss`, missing `iss` is refused.
+        if matched.iss_supported and (iss is None or not iss):
+            raise OAuthError("callback_issuer_missing")
         if iss is not None and iss != matched.issuer:
             raise OAuthError("callback_issuer_mismatch")
+
+        if before_exchange is not None:
+            before_exchange(matched)
 
         exchanged = self._exchange_form(
             endpoint=matched.exchange_endpoint,
@@ -836,27 +937,49 @@ class OAuthManager:
             _F_REFRESH: refresh_val,
             _F_EXPIRES_AT: expires_at,
         }
-        self._safe_writer.put(
-            matched.slot,
-            canonical_json(slot_doc).decode("ascii"),
-            owner=matched.owner,
-        )
+        serialized = canonical_json(slot_doc).decode("ascii")
         del slot_doc
         del access_val
         del refresh_val
 
-        return CompletedAuth(
+        completed = CompletedAuth(
             person=matched.person,
             connection_name=matched.connection_name,
             slot=matched.slot,
             owner=matched.owner,
             vendor_name=matched.vendor_name,
             vendor_domain=matched.vendor_domain,
+            vendor_scopes=matched.vendor_scopes,
             listed=matched.listed,
             resource=matched.resource,
             issuer=matched.issuer,
             registration_mode=matched.registration_mode,
         )
+        return completed, serialized
+
+    def store_completed(self, completed: CompletedAuth, slot_json: str) -> None:
+        self._safe_writer.put(completed.slot, slot_json, owner=completed.owner)
+
+    def finish(
+        self,
+        state: str,
+        code: str,
+        iss: str | None = None,
+        *,
+        person: str | None = None,
+        enforce_person: bool = False,
+    ) -> CompletedAuth:
+        """Verify `state` and `iss`, swap `code` with PKCE and store credentials in `Safe`."""
+        completed, slot_json = self.exchange_pending(
+            state,
+            code,
+            iss=iss,
+            person=person,
+            enforce_person=enforce_person,
+        )
+        self.store_completed(completed, slot_json)
+        del slot_json
+        return completed
 
     def _read_slot_doc(self, slot: str, *, owner: str | None = None) -> dict[str, Any]:
         if not valid_slot(slot):
@@ -905,15 +1028,58 @@ class OAuthManager:
             return float(self._clock()) >= float(exp)
         return False
 
+    def refresh_if_expired(
+        self,
+        slot: str,
+        *,
+        expected_resource: str | None = None,
+        owner: str | None = None,
+    ) -> bool:
+        """Refresh `slot` under its per-slot lock only if `expires_at` has passed (M8)."""
+        if not self.is_expired(slot, owner=owner):
+            return False
+        slot_lock = self._slot_lock(slot)
+        with slot_lock:
+            doc = self._read_slot_doc(slot, owner=owner)
+            exp = doc.get(_F_EXPIRES_AT)
+            if not (type(exp) is int and float(self._clock()) >= float(exp)):
+                return True
+            self._refresh_locked(slot, doc, expected_resource=expected_resource, owner=owner)
+            return True
+
     def refresh(
         self,
         slot: str,
         *,
         expected_resource: str | None = None,
         owner: str | None = None,
+        failed_access: str | None = None,
     ) -> None:
-        """Refresh the OAuth credential in `slot` once and update the safe."""
-        doc = self._read_slot_doc(slot, owner=owner)
+        """Refresh the OAuth credential in `slot` under a per-slot lock (M8)."""
+        slot_lock = self._slot_lock(slot)
+        with slot_lock:
+            doc = self._read_slot_doc(slot, owner=owner)
+            current_access = doc.get(_F_ACCESS)
+            exp = doc.get(_F_EXPIRES_AT)
+            still_expired = type(exp) is int and float(self._clock()) >= float(exp)
+            if (
+                failed_access is not None
+                and isinstance(current_access, str)
+                and current_access.strip()
+                and not hmac.compare_digest(current_access.strip(), failed_access.strip())
+                and not still_expired
+            ):
+                return
+            self._refresh_locked(slot, doc, expected_resource=expected_resource, owner=owner)
+
+    def _refresh_locked(
+        self,
+        slot: str,
+        doc: dict[str, Any],
+        *,
+        expected_resource: str | None = None,
+        owner: str | None = None,
+    ) -> None:
         stored_res = doc.get(_F_RESOURCE)
         if not isinstance(stored_res, str):
             raise OAuthError("invalid_stored_resource")

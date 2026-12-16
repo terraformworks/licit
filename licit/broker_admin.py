@@ -14,10 +14,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
+from connectors.base import Unavailable
+
 from .connections import ConnectionRegistry
 from .paste_page import DEFAULT_TTL_S, PastePage
-from .ports import Connection, SlotState
-from .safe_file import FileSafe, FileSafeWriter, init_key_file, plant_canary
+from .ports import CANARY_SLOT, Connection, SlotState
+from .safe_file import FileSafe, FileSafeWriter, _mkdir_0700, init_key_file, plant_canary
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 
 def _safe_dir(data_dir: Path) -> Path:
@@ -105,11 +110,31 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_init(data_dir: Path, key_file: Path, out: TextIO) -> int:
     _check_key_outside_data(data_dir, key_file)
     safe_dir = _safe_dir(data_dir)
-    data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(data_dir, 0o700)
-    safe_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(safe_dir, 0o700)
-    key_file.parent.mkdir(parents=True, exist_ok=True)
+    if data_dir.is_symlink():
+        raise ValueError("data directory must not be a symlink")
+    if safe_dir.is_symlink():
+        raise ValueError("safe directory must not be a symlink")
+    if key_file.is_symlink():
+        raise ValueError("key file must not be a symlink")
+    if key_file.parent.is_symlink():
+        raise ValueError("key file parent directory must not be a symlink")
+
+    _mkdir_0700(data_dir)
+    try:
+        dir_fd = os.open(data_dir, os.O_RDONLY | _NOFOLLOW | _O_DIRECTORY)
+    except NotADirectoryError:
+        raise ValueError("data directory must be a directory") from None
+    except OSError as exc:
+        if data_dir.is_symlink():
+            raise ValueError("data directory must not be a symlink") from None
+        raise PermissionError("cannot open data directory") from exc
+    try:
+        os.fchmod(dir_fd, 0o700)
+    finally:
+        os.close(dir_fd)
+
+    _mkdir_0700(safe_dir)
+    _mkdir_0700(key_file.parent)
     init_key_file(key_file)
     writer = FileSafeWriter(safe_dir, key_file)
     plant_canary(writer)
@@ -178,6 +203,14 @@ def _cmd_slot_paste(
     out: TextIO,
     err: TextIO,
 ) -> int:
+    if slot == CANARY_SLOT:
+        raise ValueError("cannot paste into the canary slot")
+    conn_path = _connections_path(data_dir)
+    if conn_path.exists() or conn_path.is_symlink():
+        reg = ConnectionRegistry(conn_path)
+        for conn in reg.all():
+            if conn.slot == slot and conn.owner != owner:
+                raise ValueError("slot owner does not match registered connection")
     writer = FileSafeWriter(_safe_dir(data_dir), key_file)
     if bind_all:
         print(
@@ -207,11 +240,16 @@ def _cmd_slot_list(data_dir: Path, key_file: Path, out: TextIO) -> int:
     safe = FileSafe(_safe_dir(data_dir), key_file)
     by_slot: dict[str, SlotState] = {state.slot: state for state in safe.list_slots()}
     conn_path = _connections_path(data_dir)
-    if conn_path.exists():
+    if conn_path.exists() or conn_path.is_symlink():
         reg = ConnectionRegistry(conn_path)
         for conn in reg.all():
             if conn.slot not in by_slot:
-                by_slot[conn.slot] = safe.describe(conn.slot)
+                try:
+                    by_slot[conn.slot] = safe.describe(conn.slot)
+                except Unavailable:
+                    by_slot[conn.slot] = SlotState(
+                        slot=conn.slot, is_set=False, owner=None, updated_at=None
+                    )
     for slot_name in sorted(by_slot):
         state = by_slot[slot_name]
         scope = state.owner if state.owner is not None else "shared"
@@ -271,7 +309,15 @@ def main(
                 )
             if args.action == "list":
                 return _cmd_slot_list(data_dir, key_file, out)
-    except (ValueError, PermissionError, FileExistsError, FileNotFoundError, KeyError, OSError) as exc:
+    except (
+        ValueError,
+        PermissionError,
+        FileExistsError,
+        FileNotFoundError,
+        KeyError,
+        OSError,
+        Unavailable,
+    ) as exc:
         print(f"error: {exc}", file=err)
         return 1
 

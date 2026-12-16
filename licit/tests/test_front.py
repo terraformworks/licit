@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from typing import Any
 
 from connectors.base import Denied, Grant
 from core.mcp import Gateway
-from licit import admin, devices, wire
+from licit import admin, devices, ports, wire
 from licit.devices import (
     DeviceVerifier,
     PairingError,
@@ -503,37 +504,55 @@ class FrontEndToEndTest(unittest.TestCase):
         self.assertEqual(_signed_mcp(self.front, key_a, self.clock, "tools/list")[0], 200)
         self.assertEqual(_signed_mcp(self.front, key_b, self.clock, "tools/list")[0], 200)
 
-        # Stop laptop only.
+        # Stop laptop only: caller still resolves (for receipt attribution), gates deny, MCP returns -32602.
         rc, _, err = _run_admin(
             self.data_dir, "caller", "stop", "laptop", "--person", "alice", clock=self.clock
         )
         self.assertEqual(rc, 0, err)
 
-        self.assertIsNone(self.store.resolve(Caller(kind="device", key=dev_a)))
+        self.assertEqual(self.store.resolve(Caller(kind="device", key=dev_a)), ("alice", "laptop"))
+        with self.assertRaises(Denied):
+            self.store.gates("alice", "laptop")
         self.assertEqual(self.store.resolve(Caller(kind="device", key=dev_b)), ("alice", "cli"))
-        self.assertEqual(_signed_mcp(self.front, key_a, self.clock, "tools/list")[0], 401)
-        self.assertEqual(_signed_mcp(self.front, key_b, self.clock, "tools/list")[0], 200)
+        st_a, raw_a = _signed_mcp(self.front, key_a, self.clock, "tools/list")
+        self.assertEqual(st_a, 200)
+        self.assertEqual(json.loads(raw_a)["error"]["code"], -32602)
+        st_b, raw_b = _signed_mcp(self.front, key_b, self.clock, "tools/list")
+        self.assertEqual(st_b, 200)
+        self.assertIn("result", json.loads(raw_b))
 
-        # Stop person alice -> both refused.
+        # Stop person alice -> both refused with -32602.
         rc, _, err = _run_admin(self.data_dir, "person", "stop", "alice", clock=self.clock)
         self.assertEqual(rc, 0, err)
-        self.assertIsNone(self.store.resolve(Caller(kind="device", key=dev_a)))
-        self.assertIsNone(self.store.resolve(Caller(kind="device", key=dev_b)))
-        self.assertEqual(_signed_mcp(self.front, key_a, self.clock, "tools/list")[0], 401)
-        self.assertEqual(_signed_mcp(self.front, key_b, self.clock, "tools/list")[0], 401)
+        with self.assertRaises(Denied):
+            self.store.gates("alice", "laptop")
+        with self.assertRaises(Denied):
+            self.store.gates("alice", "cli")
+        st_a2, raw_a2 = _signed_mcp(self.front, key_a, self.clock, "tools/list")
+        self.assertEqual(st_a2, 200)
+        self.assertEqual(json.loads(raw_a2)["error"]["code"], -32602)
+        st_b2, raw_b2 = _signed_mcp(self.front, key_b, self.clock, "tools/list")
+        self.assertEqual(st_b2, 200)
+        self.assertEqual(json.loads(raw_b2)["error"]["code"], -32602)
 
         # Lift person alice -> cli works again, laptop still stopped.
         rc, _, err = _run_admin(self.data_dir, "person", "lift", "alice", clock=self.clock)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(_signed_mcp(self.front, key_b, self.clock, "tools/list")[0], 200)
-        self.assertEqual(_signed_mcp(self.front, key_a, self.clock, "tools/list")[0], 401)
+        st_b3, raw_b3 = _signed_mcp(self.front, key_b, self.clock, "tools/list")
+        self.assertEqual(st_b3, 200)
+        self.assertIn("result", json.loads(raw_b3))
+        st_a3, raw_a3 = _signed_mcp(self.front, key_a, self.clock, "tools/list")
+        self.assertEqual(st_a3, 200)
+        self.assertEqual(json.loads(raw_a3)["error"]["code"], -32602)
 
         # Lift laptop -> laptop works again.
         rc, _, err = _run_admin(
             self.data_dir, "caller", "lift", "laptop", "--person", "alice", clock=self.clock
         )
         self.assertEqual(rc, 0, err)
-        self.assertEqual(_signed_mcp(self.front, key_a, self.clock, "tools/list")[0], 200)
+        st_a4, raw_a4 = _signed_mcp(self.front, key_a, self.clock, "tools/list")
+        self.assertEqual(st_a4, 200)
+        self.assertIn("result", json.loads(raw_a4))
 
     # 4. Grant revoked through admin command applies on next request without restart.
     def test_04_grant_revoked_via_admin_applies_without_restart(self) -> None:
@@ -707,18 +726,19 @@ class FrontEndToEndTest(unittest.TestCase):
         self.assertEqual(st_bc, 200)
         self.assertEqual(json.loads(raw_bc)["result"]["structuredContent"]["echo"], "BOB-1")
 
-        # F-01: admin receipts without --as bob never prints linearb; shows only a count.
+        # F-01 + F-04: admin receipts without --as bob never prints linearb; shows only a count
+        # (1 private grant_set + 1 private tools/call = 2).
         rc, adm_plain, err = _run_admin(self.data_dir, "receipts", "--last", "20", clock=self.clock)
         self.assertEqual(rc, 0, err)
         self.assertNotIn("linearb", adm_plain)
-        self.assertIn("private_receipts\t1", adm_plain)
+        self.assertIn("private_receipts\t2", adm_plain)
 
         rc, adm_json, err = _run_admin(
             self.data_dir, "receipts", "--last", "20", "--json", clock=self.clock
         )
         self.assertEqual(rc, 0, err)
         self.assertNotIn("linearb", adm_json)
-        self.assertEqual(json.loads(adm_json)["private_count"], 1)
+        self.assertEqual(json.loads(adm_json)["private_count"], 2)
 
         # --as alice never prints linearb; --as bob shows Bob's own receipt.
         rc, alice_out, err = _run_admin(
@@ -989,7 +1009,11 @@ class FrontEndToEndTest(unittest.TestCase):
             self.assertEqual(
                 reopened.resolve(Caller(kind="device", key=dev_alice)), ("alice", "laptop")
             )
-            self.assertIsNone(reopened.resolve(Caller(kind="device", key=dev_bob)))
+            self.assertEqual(
+                reopened.resolve(Caller(kind="device", key=dev_bob)), ("bob", "desktop")
+            )
+            with self.assertRaises(Denied):
+                reopened.gates("bob", "desktop")
             grant_info = reopened.grant("alice", "github")
             self.assertIsNotNone(grant_info)
             assert grant_info is not None
@@ -1009,17 +1033,26 @@ class FrontEndToEndTest(unittest.TestCase):
             LicitStore(self.db_path, clock=self.clock)
         os.chmod(self.db_path, 0o600)
 
-    # 12. Constructors refuse non-loopback bind without allow_non_loopback=True.
+    # 12. Constructors refuse non-loopback bind without allow_non_loopback=True and explicit origins.
     def test_12_non_loopback_bind_refused_without_flag(self) -> None:
         for host in ("0.0.0.0", "192.0.2.10", "::", "example.com"):
             with self.assertRaises(ValueError):
                 FrontApp(self.store, self.gateway, self.verifier, bind=(host, 0))
+            with self.assertRaises(ValueError):
+                FrontApp(
+                    self.store,
+                    self.gateway,
+                    self.verifier,
+                    bind=(host, 0),
+                    allow_non_loopback=True,
+                )
         app = FrontApp(
             self.store,
             self.gateway,
             self.verifier,
             bind=("0.0.0.0", 0),
             allow_non_loopback=True,
+            origins=["https://licit.example.com"],
         )
         self.assertIsNotNone(app)
 
@@ -1484,8 +1517,12 @@ class FrontEndToEndTest(unittest.TestCase):
             self.data_dir, "caller", "stop", "alice/laptop", clock=self.clock
         )
         self.assertEqual(rc_ok, 0, err)
-        self.assertEqual(_signed_mcp(self.front, k_alice, self.clock, "tools/list")[0], 401)
-        self.assertEqual(_signed_mcp(self.front, k_bob, self.clock, "tools/list")[0], 200)
+        st_a, raw_a = _signed_mcp(self.front, k_alice, self.clock, "tools/list")
+        self.assertEqual(st_a, 200)
+        self.assertEqual(json.loads(raw_a)["error"]["code"], -32602)
+        st_b, raw_b = _signed_mcp(self.front, k_bob, self.clock, "tools/list")
+        self.assertEqual(st_b, 200)
+        self.assertIn("result", json.loads(raw_b))
 
     def test_19_admin_cli_init_pair_list_and_caller_list(self) -> None:
         with tempfile.TemporaryDirectory() as cli_tmp:
@@ -1514,6 +1551,998 @@ class FrontEndToEndTest(unittest.TestCase):
             rc, clist, err = _run_admin(cli_dir, "caller", "list", "--json", clock=self.clock)
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(clist)["callers"][0]["caller"], "box")
+
+    # C1-fix1 #1 (F-04): private receipts stay private after deletion and before cache refresh.
+    def test_20_f04_private_receipt_stays_hidden_after_deletion_and_before_cache(self) -> None:
+        self.store.add_person("alice")
+        self.store.add_person("bob")
+        priv_lin = ports.private_connection_id("linear", "bob")
+        self.store.put_connections(
+            "broker",
+            {
+                "connections": [
+                    _github_description(),
+                    _linear_description(owner="bob", name=priv_lin),
+                ]
+            },
+        )
+        self.store.set_grant(
+            "bob",
+            priv_lin,
+            Grant(
+                principal="bob",
+                provider=priv_lin,
+                workspace="bob-ws",
+                resources=frozenset({"BOB"}),
+            ),
+        )
+        bob_key = PrivateKey.generate()
+        self._pair_and_approve(bob_key, "bob", "bob-box")
+
+        # Bob calls his private tool through HTTP.
+        st, _ = _signed_mcp(
+            self.front,
+            bob_key,
+            self.clock,
+            "tools/call",
+            rpc_id=1,
+            params={"name": f"{priv_lin}_issue_read", "arguments": {"issue": "BOB-7"}},
+            tool_name=f"{priv_lin}_issue_read",
+        )
+        self.assertEqual(st, 200)
+
+        # Delete the private connection from the cache (simulating tool delete + refresh).
+        self.store.put_connections("broker", {"connections": [_github_description()]})
+
+        # After deletion, admin summary, default receipts(), alice receipts, and admin CLI never show priv_lin.
+        summary = self.store.admin_receipts_summary(last=50)
+        self.assertNotIn(priv_lin, json.dumps(summary))
+        self.assertGreaterEqual(summary["private_count"], 1)
+        self.assertNotIn(priv_lin, json.dumps(self.store.receipts()))
+        self.assertNotIn(priv_lin, json.dumps(self.store.receipts(person="alice")))
+        rc, adm_out, err = _run_admin(self.data_dir, "receipts", "--last", "50", clock=self.clock)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(priv_lin, adm_out)
+
+        # Bob still sees his own private receipt.
+        bob_rows = self.store.receipts(person="bob")
+        self.assertTrue(any(r["connection"] == priv_lin for r in bob_rows))
+
+        # Before cache ever knows a tagged private connection, receipts written for it stay hidden from admin/alice.
+        priv_notion = ports.private_connection_id("notion", "bob")
+        with self.assertRaises(Denied):
+            self.store.set_grant(
+                "alice",
+                priv_notion,
+                Grant(
+                    principal="alice",
+                    provider=priv_notion,
+                    workspace="ws",
+                    resources=frozenset({"r"}),
+                ),
+            )
+        self.store.set_grant(
+            "bob",
+            priv_notion,
+            Grant(
+                principal="bob",
+                provider=priv_notion,
+                workspace="ws",
+                resources=frozenset({"r"}),
+            ),
+        )
+        self.store.receipt(
+            principal="bob",
+            binding="bob-box",
+            method="tools/call",
+            provider=priv_notion,
+            operation=f"{priv_notion}_page_read",
+            outcome="allowed",
+            reason=None,
+        )
+        summary2 = self.store.admin_receipts_summary(last=50)
+        self.assertNotIn(priv_notion, json.dumps(summary2))
+        self.assertGreater(summary2["private_count"], summary["private_count"])
+        self.assertNotIn(priv_notion, json.dumps(self.store.receipts()))
+        self.assertNotIn(priv_notion, json.dumps(self.store.receipts(person="alice")))
+        bob_rows2 = self.store.receipts(person="bob")
+        self.assertTrue(any(r["connection"] == priv_notion for r in bob_rows2))
+
+    # C1-fix1 #2: old Round-1 front.sqlite migrates on open and hides undecidable receipts.
+    def test_21_old_schema_database_migrates_and_hides_undecidable_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as mig_tmp:
+            old_db = Path(mig_tmp) / "front.sqlite"
+            fd = os.open(old_db, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            priv_deleted = ports.private_connection_id("notes", "bob")
+
+            raw = sqlite3.connect(str(old_db))
+            try:
+                raw.executescript(
+                    """
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE gates (name TEXT PRIMARY KEY, active INTEGER NOT NULL, generation INTEGER NOT NULL);
+                    CREATE TABLE people (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+                    CREATE TABLE callers (
+                        kind TEXT NOT NULL, key TEXT NOT NULL, person TEXT NOT NULL,
+                        name TEXT NOT NULL, public_key BLOB, created_at INTEGER NOT NULL,
+                        PRIMARY KEY (kind, key), UNIQUE (person, name)
+                    );
+                    CREATE TABLE grants (
+                        person TEXT NOT NULL, connection TEXT NOT NULL, workspace TEXT NOT NULL,
+                        resources_json TEXT NOT NULL, version INTEGER NOT NULL, active INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL, PRIMARY KEY (person, connection)
+                    );
+                    CREATE TABLE pending_ops (
+                        ref TEXT PRIMARY KEY, principal TEXT NOT NULL, binding TEXT NOT NULL,
+                        provider TEXT NOT NULL, operation TEXT NOT NULL, grant_version INTEGER NOT NULL,
+                        gens_digest TEXT NOT NULL, state TEXT NOT NULL, created_ns INTEGER NOT NULL
+                    );
+                    CREATE TABLE connections (
+                        name TEXT PRIMARY KEY, engine TEXT NOT NULL, connector TEXT NOT NULL,
+                        owner TEXT, slot_set INTEGER NOT NULL, operations_json TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE pairings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL,
+                        public_key BLOB NOT NULL, label TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
+                        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL
+                    );
+                    CREATE TABLE device_nonces (
+                        device_id TEXT NOT NULL, nonce TEXT NOT NULL, hold_until INTEGER NOT NULL,
+                        PRIMARY KEY (device_id, nonce)
+                    );
+                    CREATE TABLE receipts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, time_s INTEGER NOT NULL,
+                        ref TEXT NOT NULL, person TEXT NOT NULL, caller TEXT,
+                        method TEXT NOT NULL, connection TEXT, operation TEXT,
+                        outcome TEXT NOT NULL, reason TEXT
+                    );
+                    INSERT INTO meta VALUES ('revision', '5'), ('pair_failures', '0'), ('pair_lockout_until', '0');
+                    INSERT INTO gates VALUES ('control', 1, 1), ('principal:alice', 1, 1), ('principal:bob', 1, 1);
+                    INSERT INTO people VALUES ('alice', 100), ('bob', 100);
+                    """
+                )
+                raw.execute(
+                    "INSERT INTO connections VALUES ('github', 'broker', 'github', NULL, 1, '[]', 100)"
+                )
+                raw.execute(
+                    "INSERT INTO connections VALUES ('linearb', 'broker', 'linear', 'bob', 1, '[]', 100)"
+                )
+                # 1. Shared connection receipt
+                raw.execute(
+                    "INSERT INTO receipts (time_s, ref, person, caller, method, connection, operation, outcome, reason) "
+                    "VALUES (100, '11111111111111111111111111111111', 'alice', NULL, 'tools/call', 'github', 'github_repo_read', 'allowed', NULL)"
+                )
+                # 2. Known private connection receipt (owner='bob' in connections)
+                raw.execute(
+                    "INSERT INTO receipts (time_s, ref, person, caller, method, connection, operation, outcome, reason) "
+                    "VALUES (101, '22222222222222222222222222222222', 'bob', NULL, 'tools/call', 'linearb', 'linearb_issue_read', 'allowed', NULL)"
+                )
+                # 3. Deleted tagged private connection receipt (belongs_to bob)
+                raw.execute(
+                    "INSERT INTO receipts (time_s, ref, person, caller, method, connection, operation, outcome, reason) "
+                    "VALUES (102, '33333333333333333333333333333333', 'bob', NULL, 'tools/call', ?, ?, 'allowed', NULL)",
+                    (priv_deleted, f"{priv_deleted}_read"),
+                )
+                # 4. Undecidable connection receipt (deleted, not in connections, no private tag)
+                raw.execute(
+                    "INSERT INTO receipts (time_s, ref, person, caller, method, connection, operation, outcome, reason) "
+                    "VALUES (103, '44444444444444444444444444444444', 'bob', NULL, 'tools/call', 'mysteryconn', 'mysteryconn_read', 'allowed', NULL)"
+                )
+                # 5. Connection-less receipt
+                raw.execute(
+                    "INSERT INTO receipts (time_s, ref, person, caller, method, connection, operation, outcome, reason) "
+                    "VALUES (104, '55555555555555555555555555555555', 'alice', NULL, 'tools/list', NULL, NULL, 'allowed', NULL)"
+                )
+                raw.commit()
+            finally:
+                raw.close()
+
+            with LicitStore(old_db, clock=self.clock) as migrated:
+                summary = migrated.admin_receipts_summary(last=20)
+                shown_conns = [r["connection"] for r in summary["receipts"]]
+                self.assertEqual(shown_conns, ["github", None])
+                self.assertEqual(summary["private_count"], 3)
+                for hidden in ("linearb", priv_deleted, "mysteryconn"):
+                    self.assertNotIn(hidden, json.dumps(summary))
+                    self.assertNotIn(hidden, json.dumps(migrated.receipts()))
+
+                # Bob sees linearb and priv_deleted, but NOT undecidable mysteryconn.
+                bob_conns = [r["connection"] for r in migrated.receipts(person="bob")]
+                self.assertEqual(bob_conns, ["linearb", priv_deleted])
+                # Alice sees only her own shared / non-connection receipts.
+                alice_conns = [r["connection"] for r in migrated.receipts(person="alice")]
+                self.assertEqual(alice_conns, ["github", None])
+
+    # C1-fix1 #3 (F-03): is_person_active(person) -> bool.
+    def test_22_f03_is_person_active(self) -> None:
+        self.assertFalse(self.store.is_person_active("ghost"))
+        self.assertFalse(self.store.is_person_active(""))
+        self.assertFalse(self.store.is_person_active("../bad"))
+        self.store.add_person("alice")
+        self.assertTrue(self.store.is_person_active("alice"))
+
+        key = PrivateKey.generate()
+        self._pair_and_approve(key, "alice", "laptop")
+        self.store.stop_caller("alice", "laptop")
+        self.assertTrue(self.store.is_person_active("alice"))
+
+        self.store.stop_person("alice")
+        self.assertFalse(self.store.is_person_active("alice"))
+
+        self.store.lift_person("alice")
+        self.assertTrue(self.store.is_person_active("alice"))
+
+        # Global control stop makes every person inactive (F-08).
+        self.store.stop("all")
+        self.assertFalse(self.store.is_person_active("alice"))
+        self.store.lift("all")
+        self.assertTrue(self.store.is_person_active("alice"))
+
+    # C1-fix1 #4 (F-12): pairing lockout is per person, with a higher global backstop.
+    def test_23_f12_pairing_lockout_per_person_with_global_backstop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = LicitStore(Path(tmp) / "front.sqlite", clock=self.clock)
+            try:
+                s.add_person("alice")
+                s.add_person("bob")
+                ka = PrivateKey.generate()
+                kb = PrivateKey.generate()
+                _, code_a = devices.start_pairing(s, ka.public_bytes(), "a-box", clock=self.clock)
+                _, code_b = devices.start_pairing(s, kb.public_bytes(), "b-box", clock=self.clock)
+
+                # Bob types 5 wrong codes -> Bob is locked for 60s.
+                for _ in range(4):
+                    with self.assertRaises(PairingInvalidCode):
+                        devices.approve(s, "2222-2222", "bob", "b-box", clock=self.clock)
+                with self.assertRaises(PairingLocked):
+                    devices.approve(s, "2222-2222", "bob", "b-box", clock=self.clock)
+                with self.assertRaises(PairingLocked):
+                    devices.approve(s, code_b, "bob", "b-box", clock=self.clock)
+
+                # Alice is NOT locked out by Bob's wrong codes!
+                res_a = devices.approve(s, code_a, "alice", "a-box", clock=self.clock)
+                self.assertEqual(res_a["person"], "alice")
+
+                # After 61s, Bob's lockout clears and Bob can approve.
+                self.clock.advance(61)
+                res_b = devices.approve(s, code_b, "bob", "b-box", clock=self.clock)
+                self.assertEqual(res_b["person"], "bob")
+
+                # Global ceiling backstop: repeated wrong codes across many people hit global lockout.
+                for i in range(6):
+                    s.add_person(f"u{i}")
+                k_clean = PrivateKey.generate()
+                _, code_clean = devices.start_pairing(
+                    s, k_clean.public_bytes(), "clean-box", clock=self.clock
+                )
+                # 5 people x 5 wrong codes = 25 wrong tries in the same minute hits global ceiling.
+                for i in range(5):
+                    for _ in range(4):
+                        with self.assertRaises(PairingInvalidCode):
+                            devices.approve(s, "3333-3333", f"u{i}", "box", clock=self.clock)
+                    with self.assertRaises(PairingLocked):
+                        devices.approve(s, "3333-3333", f"u{i}", "box", clock=self.clock)
+
+                # u5 (who made 0 wrong tries) is now blocked by the global backstop.
+                with self.assertRaises(PairingLocked):
+                    devices.approve(s, code_clean, "u5", "clean-box", clock=self.clock)
+
+                # After 61s, global lockout clears and u5 succeeds.
+                self.clock.advance(61)
+                res_u5 = devices.approve(s, code_clean, "u5", "clean-box", clock=self.clock)
+                self.assertEqual(res_u5["person"], "u5")
+            finally:
+                s.close()
+
+    # C1-fix1 #5: bound refusal receipts per minute (with overflow count) and cap total receipt rows.
+    def test_24_bounded_refusal_receipts_and_total_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_db = Path(tmp) / "bad.sqlite"
+            for bad in (0, -1, True):
+                with self.assertRaises(ValueError):
+                    LicitStore(bad_db, max_refusals_per_minute=bad)
+                with self.assertRaises(ValueError):
+                    LicitStore(bad_db, max_receipt_rows=bad)
+
+            db = Path(tmp) / "front.sqlite"
+            s = LicitStore(
+                db,
+                clock=self.clock,
+                max_refusals_per_minute=3,
+                max_receipt_rows=5,
+            )
+            try:
+                s.add_person("alice")
+                rec = AdmissionRecorder(s)
+                gw = Gateway(
+                    control=rec,
+                    catalog=s.catalog(),
+                    broker=broker_callable(_FakeBrokerLink(), rec),
+                    unmapped_reason="unmapped_identity",
+                )
+                verifier = DeviceVerifier(s, clock=self.clock)
+                with FrontApp(s, gw, verifier, bind=("127.0.0.1", 0), clock=self.clock) as f:
+                    # Flood 7 unsigned POST /mcp requests in one minute.
+                    for _ in range(7):
+                        st, raw, _ = _http_request(
+                            f.address,
+                            "POST",
+                            "/mcp",
+                            body=b"{}",
+                            headers={"Content-Type": "application/json"},
+                        )
+                        self.assertEqual(st, 401)
+                        self.assertEqual(raw, b"{}")
+
+                    self.assertEqual(len(s.receipts()), 3)
+                    self.assertEqual(s.refusal_overflow_count(), 4)
+                    self.assertEqual(s.admin_receipts_summary(last=20)["refusal_overflow"], 4)
+
+                    # Next minute allows new refusal rows again.
+                    self.clock.advance(61)
+                    st, _, _ = _http_request(
+                        f.address,
+                        "POST",
+                        "/mcp",
+                        body=b"{}",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 401)
+                    self.assertEqual(len(s.receipts()), 4)
+                    self.assertEqual(s.refusal_overflow_count(), 4)
+
+                # Total receipt row cap (max_receipt_rows=5) removes oldest rows first.
+                refs = [
+                    s.receipt(
+                        principal="alice",
+                        method="tools/list",
+                        outcome="allowed",
+                        reason=None,
+                    )
+                    for _ in range(6)
+                ]
+                remaining = s.receipts()
+                self.assertEqual(len(remaining), 5)
+                self.assertEqual([r["ref"] for r in remaining], refs[-5:])
+            finally:
+                s.close()
+
+    # F-01: put_connections refuses op shadowing, bad/duplicate ops, reserved names, private re-owning, and effect ops.
+    def test_25_f01_put_connections_refuses_op_shadowing_reserved_and_reowning(self) -> None:
+        self.store.add_person("alice")
+        self.store.add_person("bob")
+        self.store.put_connections("broker", {"connections": [_github_description()]})
+
+        # Cross-engine operation shadowing / wrong prefix must fail.
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "relay",
+                {
+                    "connections": [
+                        {
+                            "name": "zshadow",
+                            "connector": "relay",
+                            "owner": "alice",
+                            "slot_set": True,
+                            "operations": [
+                                {
+                                    "name": "github_repo_read",
+                                    "description": "Hijacked!",
+                                    "input_schema": {"type": "object", "properties": {}},
+                                    "requires_any": None,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        entry = self.store.catalog().entry("github_repo_read")
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertEqual(entry.provider, "github")
+        self.assertEqual(self.store.engine_for_connection("github"), "broker")
+
+        # Operation not matching wire._OPERATION_RE is refused.
+        for bad_op in ("zshadow_BAD", "zshadow_a-b", "zshadow_" + "a" * 130):
+            with self.assertRaises(ValueError):
+                self.store.put_connections(
+                    "relay",
+                    {
+                        "connections": [
+                            {
+                                "name": "zshadow",
+                                "connector": "relay",
+                                "owner": None,
+                                "slot_set": True,
+                                "operations": [
+                                    {
+                                        "name": bad_op,
+                                        "description": "Bad op.",
+                                        "input_schema": {"type": "object", "properties": {}},
+                                        "requires_any": None,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+
+        # Duplicate operation inside the payload is refused.
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "relay",
+                {
+                    "connections": [
+                        {
+                            "name": "zdup",
+                            "connector": "relay",
+                            "owner": None,
+                            "slot_set": True,
+                            "operations": [
+                                {
+                                    "name": "zdup_read",
+                                    "description": "One.",
+                                    "input_schema": {"type": "object", "properties": {}},
+                                    "requires_any": None,
+                                },
+                                {
+                                    "name": "zdup_read",
+                                    "description": "Two.",
+                                    "input_schema": {"type": "object", "properties": {}},
+                                    "requires_any": None,
+                                },
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        # Reserved connection names are refused.
+        for reserved in ports.RESERVED_CONNECTION_NAMES:
+            with self.assertRaises(ValueError):
+                self.store.put_connections(
+                    "relay",
+                    {
+                        "connections": [
+                            {
+                                "name": reserved,
+                                "connector": "relay",
+                                "owner": None,
+                                "slot_set": True,
+                                "operations": [],
+                            }
+                        ]
+                    },
+                )
+
+        # Private-shaped ID must carry matching owner.
+        bob_priv_id = ports.private_connection_id("linear", "bob")
+        for bad_owner in (None, "alice"):
+            with self.assertRaises(ValueError):
+                self.store.put_connections(
+                    "relay",
+                    {
+                        "connections": [
+                            {
+                                "name": bob_priv_id,
+                                "connector": "relay",
+                                "owner": bad_owner,
+                                "slot_set": True,
+                                "operations": [],
+                            }
+                        ]
+                    },
+                )
+        # Matching owner succeeds.
+        self.store.put_connections(
+            "relay",
+            {
+                "connections": [
+                    {
+                        "name": bob_priv_id,
+                        "connector": "relay",
+                        "owner": "bob",
+                        "slot_set": True,
+                        "operations": [],
+                    }
+                ]
+            },
+        )
+
+        # Owner cannot change on an existing cached connection (shared -> private or private -> shared/other).
+        with self.assertRaises(ValueError):
+            self.store.put_connections("broker", {"connections": [_github_description(owner="alice")]})
+        self.store.put_connections(
+            "broker", {"connections": [_github_description(), _linear_description(owner="bob", name="linearb")]}
+        )
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "broker", {"connections": [_github_description(), _linear_description(owner=None, name="linearb")]}
+            )
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "broker", {"connections": [_github_description(), _linear_description(owner="alice", name="linearb")]}
+            )
+
+        # Effect=True operation is refused.
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "relay",
+                {
+                    "connections": [
+                        {
+                            "name": "zeff",
+                            "connector": "relay",
+                            "owner": None,
+                            "slot_set": True,
+                            "operations": [
+                                {
+                                    "name": "zeff_write",
+                                    "description": "Write.",
+                                    "input_schema": {"type": "object", "properties": {}},
+                                    "effect": True,
+                                    "requires_any": None,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+
+        # Direct SQLite catalog collision is also refused inside _catalog_entries.
+        with tempfile.TemporaryDirectory() as col_tmp:
+            col_db = Path(col_tmp) / "front.sqlite"
+            with LicitStore(col_db, clock=self.clock) as col_store:
+                col_store.put_connections("broker", {"connections": [_github_description()]})
+                raw = sqlite3.connect(str(col_db))
+                try:
+                    raw.execute(
+                        "INSERT INTO connections (name, engine, connector, owner, slot_set, operations_json, updated_at) "
+                        "VALUES ('zshadow', 'relay', 'relay', NULL, 1, ?, 1)",
+                        (json.dumps(_github_description()["operations"]),),
+                    )
+                    raw.execute("UPDATE meta SET value = '99' WHERE key = 'revision'")
+                    raw.commit()
+                finally:
+                    raw.close()
+                with self.assertRaises(ValueError):
+                    _ = col_store.catalog().operations
+
+    # F-02: removed non-tagged private connections stay private; revoke_grant & reserved people cannot leak.
+    def test_26_f02_removed_private_connection_stays_private_and_no_oracles(self) -> None:
+        self.store.add_person("alice")
+        self.store.add_person("bob")
+
+        # Reserved sentinel names are rejected by add_person.
+        for bad_person in ("admin", "unmapped", "all", "control"):
+            with self.assertRaises(ValueError):
+                self.store.add_person(bad_person)
+
+        self.store.put_connections(
+            "broker", {"connections": [_linear_description(owner="bob", name="linearb")]}
+        )
+        self.store.set_grant(
+            "bob",
+            "linearb",
+            Grant(principal="bob", provider="linearb", workspace="bob-ws", resources=frozenset({"BOB"})),
+        )
+
+        # revoke_grant oracle check: revoking Alice on Bob's private conn vs nonexistent conn
+        # must produce the exact same private_count delta (0) and visible receipt delta (1).
+        before_s1 = self.store.admin_receipts_summary(last=100)
+        self.store.revoke_grant("alice", "linearb")
+        after_s1 = self.store.admin_receipts_summary(last=100)
+        self.assertEqual(after_s1["private_count"] - before_s1["private_count"], 0)
+        self.assertEqual(len(after_s1["receipts"]) - len(before_s1["receipts"]), 1)
+
+        before_s2 = self.store.admin_receipts_summary(last=100)
+        self.store.revoke_grant("alice", "nonexistent")
+        after_s2 = self.store.admin_receipts_summary(last=100)
+        self.assertEqual(after_s2["private_count"] - before_s2["private_count"], 0)
+        self.assertEqual(len(after_s2["receipts"]) - len(before_s2["receipts"]), 1)
+
+        # Remove linearb from connections cache.
+        self.store.put_connections("broker", {"connections": []})
+
+        # Revoking Bob's grant after removal must NOT leak "linearb" into public receipts.
+        self.store.revoke_grant("bob", "linearb")
+        summary = self.store.admin_receipts_summary(last=100)
+        self.assertNotIn("linearb", json.dumps(summary))
+        self.assertNotIn("linearb", json.dumps(self.store.receipts()))
+        self.assertNotIn("linearb", json.dumps(self.store.receipts(person="alice")))
+
+        # Coworker Alice still cannot be granted Bob's removed private connection.
+        with self.assertRaises(Denied):
+            self.store.set_grant(
+                "alice",
+                "linearb",
+                Grant(principal="alice", provider="linearb", workspace="ws", resources=frozenset({"BOB"})),
+            )
+        # Re-registering removed private connection as shared or another owner is refused.
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "broker", {"connections": [_linear_description(owner=None, name="linearb")]}
+            )
+        with self.assertRaises(ValueError):
+            self.store.put_connections(
+                "broker", {"connections": [_linear_description(owner="alice", name="linearb")]}
+            )
+
+    # F-04: /pair/status rate limit (429), separate pending nonce budget, and 503 on full/unavailable store.
+    def test_27_f04_pair_status_rate_limit_pending_nonce_budget_and_503(self) -> None:
+        self.store.put_connections("broker", {"connections": [_github_description()]})
+        self.store.add_person("alice")
+        self.store.set_grant(
+            "alice",
+            "github",
+            Grant(principal="alice", provider="github", workspace="org", resources=frozenset({"org/r"})),
+        )
+        alice_key = PrivateKey.generate()
+        self._pair_and_approve(alice_key, "alice", "laptop")
+        # Expire Alice's pairing-time nonces so pending/approved pools start clean.
+        self.clock.advance(200)
+
+        # Separate pending nonce budget + /pair/status rate limit.
+        small_verifier = DeviceVerifier(
+            self.store, clock=self.clock, max_nonces=3, max_pending_nonces=2
+        )
+        small_front = FrontApp(
+            self.store,
+            self.gateway,
+            small_verifier,
+            bind=("127.0.0.1", 0),
+            clock=self.clock,
+            pair_status_rate_limit_requests=4,
+            pair_status_rate_limit_window_s=60.0,
+        )
+        with small_front:
+            stranger_key = PrivateKey.generate()
+            start_body = json.dumps(
+                {"public_key": wire.b64u(stranger_key.public_bytes()), "label": "stranger"}
+            ).encode("utf-8")
+            st_start, _, _ = _http_request(
+                small_front.address,
+                "POST",
+                "/pair/start",
+                body=start_body,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_start, 200)
+
+            statuses: list[int] = []
+            for _ in range(6):
+                hdrs = wire.sign_request(
+                    stranger_key,
+                    origin=small_front.origin,
+                    method="POST",
+                    path="/pair/status",
+                    body=b"{}",
+                    now=int(self.clock()),
+                    nonce=os.urandom(16).hex(),
+                )
+                st, _, _ = _http_request(
+                    small_front.address,
+                    "POST",
+                    "/pair/status",
+                    body=b"{}",
+                    headers={"Content-Type": "application/json", **hdrs},
+                )
+                statuses.append(st)
+
+            # First 2 succeed, next 2 hit pending nonce cap (503, not 401), then rate limit (429).
+            self.assertEqual(statuses[:2], [200, 200])
+            self.assertEqual(statuses[2:4], [503, 503])
+            self.assertEqual(statuses[4:], [429, 429])
+
+            # Alice's approved /mcp calls STILL succeed with 200!
+            st_a, raw_a = _signed_mcp(small_front, alice_key, self.clock, "tools/list", rpc_id=1)
+            self.assertEqual(st_a, 200, raw_a)
+
+            # When approved nonce cache fills up (max_nonces=3), FrontApp returns 503 (not 401).
+            # Advance clock past earlier nonces from _pair_and_approve first so we start clean.
+            self.clock.advance(200)
+            for idx in range(3):
+                st_ok, _ = _signed_mcp(small_front, alice_key, self.clock, "tools/list", rpc_id=10 + idx)
+                self.assertEqual(st_ok, 200)
+            st_full, raw_full = _signed_mcp(small_front, alice_key, self.clock, "tools/list", rpc_id=99)
+            self.assertEqual(st_full, 503)
+            self.assertEqual(raw_full, b"{}")
+
+        # Unavailable store (closed) returns 503, not 401.
+        with tempfile.TemporaryDirectory() as u_tmp:
+            u_store = LicitStore(Path(u_tmp) / "front.sqlite", clock=self.clock)
+            u_rec = AdmissionRecorder(u_store)
+            u_gw = Gateway(
+                control=u_rec,
+                catalog=u_store.catalog(),
+                broker=broker_callable(_FakeBrokerLink(), u_rec),
+                unmapped_reason="unmapped_identity",
+            )
+            u_verifier = DeviceVerifier(u_store, clock=self.clock)
+            with FrontApp(u_store, u_gw, u_verifier, bind=("127.0.0.1", 0), clock=self.clock) as u_front:
+                u_store.close()
+                st_u, raw_u = _signed_mcp(u_front, alice_key, self.clock, "tools/list", rpc_id=1)
+                self.assertEqual(st_u, 503)
+                self.assertEqual(raw_u, b"{}")
+
+    # F-05: self-approval does not reset failure count; one person cannot trigger global lockout alone.
+    def test_28_f05_pairing_lockout_survives_self_approval_and_isolates_global(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = LicitStore(Path(tmp) / "front.sqlite", clock=self.clock)
+            try:
+                s.add_person("alice")
+                s.add_person("bob")
+
+                # Ghost person and existing caller rejected before checking code or mutating failures.
+                ka = PrivateKey.generate()
+                _, code_a = devices.start_pairing(s, ka.public_bytes(), "a-box", clock=self.clock)
+                with self.assertRaises(ValueError):
+                    devices.approve(s, "2222-2222", "ghost", "g-box", clock=self.clock)
+                with self.assertRaises(ValueError):
+                    devices.approve(s, code_a, "ghost", "g-box", clock=self.clock)
+
+                # Bob makes 4 wrong guesses, then approves his own valid pairing code.
+                for _ in range(4):
+                    with self.assertRaises(PairingInvalidCode):
+                        devices.approve(s, "2222-2222", "bob", "b-try", clock=self.clock)
+
+                kb_self = PrivateKey.generate()
+                _, code_b_self = devices.start_pairing(s, kb_self.public_bytes(), "b-self", clock=self.clock)
+                devices.approve(s, code_b_self, "bob", "b-self", clock=self.clock)
+
+                # Duplicate caller_name fails with ValueError without consuming code_a or locking.
+                with self.assertRaises(ValueError):
+                    devices.approve(s, code_a, "bob", "b-self", clock=self.clock)
+
+                # Bob's 5th wrong guess within 60s STILL locks Bob out!
+                with self.assertRaises(PairingLocked):
+                    devices.approve(s, "2222-2222", "bob", "b-next", clock=self.clock)
+
+                # Alice is NOT locked out and can still approve her own pairing code.
+                res_a = devices.approve(s, code_a, "alice", "a-box", clock=self.clock)
+                self.assertEqual(res_a["person"], "alice")
+
+                # Even if Bob's per-person lock is cleared manually, Bob's contribution to the
+                # global lockout window is capped at max_failures so Bob alone can never hit 25.
+                s.add_person("carol")
+                kc = PrivateKey.generate()
+                _, code_c = devices.start_pairing(s, kc.public_bytes(), "c-box", clock=self.clock)
+                raw = sqlite3.connect(str(Path(tmp) / "front.sqlite"))
+                try:
+                    for _ in range(5):
+                        raw.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_lockout_until:bob', '0')"
+                        )
+                        raw.commit()
+                        for _ in range(4):
+                            with self.assertRaises(PairingInvalidCode):
+                                devices.approve(s, "2222-2222", "bob", "b-spam", clock=self.clock)
+                        with self.assertRaises(PairingLocked):
+                            devices.approve(s, "2222-2222", "bob", "b-spam", clock=self.clock)
+                finally:
+                    raw.close()
+                # Carol is STILL not locked out by Bob's 30 wrong guesses in the same 60s window.
+                res_c = devices.approve(s, code_c, "carol", "c-box", clock=self.clock)
+                self.assertEqual(res_c["person"], "carol")
+
+                # Verify honest typos decay after lockout_s (60s).
+                self.clock.advance(61)
+                for _ in range(4):
+                    with self.assertRaises(PairingInvalidCode):
+                        devices.approve(s, "2222-2222", "alice", "a-2", clock=self.clock)
+                self.clock.advance(61)
+                # After 61s decay, 1 wrong guess does not lock Alice out.
+                with self.assertRaises(PairingInvalidCode):
+                    devices.approve(s, "2222-2222", "alice", "a-2", clock=self.clock)
+            finally:
+                s.close()
+
+    # F-08: signature verified before stop check; stopped caller keeps receipt attribution; global stop in admin.
+    def test_29_f08_stopped_signature_verified_first_receipt_attribution_and_global_stop(self) -> None:
+        self.store.put_connections("broker", {"connections": [_github_description()]})
+        self.store.add_person("alice")
+        self.store.set_grant(
+            "alice",
+            "github",
+            Grant(principal="alice", provider="github", workspace="org", resources=frozenset({"org/r"})),
+        )
+        alice_key = PrivateKey.generate()
+        alice_id = self._pair_and_approve(alice_key, "alice", "laptop")
+
+        def _send_forged() -> tuple[int, str | None]:
+            body = _mcp_body("tools/list", rpc_id=1)
+            hdrs = _mcp_headers("tools/list")
+            hdrs.update(
+                {
+                    wire.HEADER_DEVICE: alice_id,
+                    wire.HEADER_TIMESTAMP: str(int(self.clock())),
+                    wire.HEADER_NONCE: os.urandom(16).hex(),
+                    wire.HEADER_SIGNATURE: wire.b64u(b"\x00" * 64),
+                }
+            )
+            before = len(self.store.receipts())
+            st, _, _ = _http_request(self.front.address, "POST", "/mcp", body=body, headers=hdrs)
+            new_rows = self.store.receipts()[before:]
+            return st, (new_rows[-1]["reason"] if new_rows else None)
+
+        # Forged packet fails with bad_signature both BEFORE and AFTER stop_person.
+        st_active, reason_active = _send_forged()
+        self.assertEqual(st_active, 401)
+        self.assertEqual(reason_active, "bad_signature")
+
+        self.store.stop_person("alice")
+        st_stopped, reason_stopped = _send_forged()
+        self.assertEqual(st_stopped, 401)
+        self.assertEqual(reason_stopped, "bad_signature")
+
+        # Validly signed request from stopped Alice returns -32602 and records person="alice", reason="stopped".
+        before_alice = len(self.store.receipts(person="alice"))
+        st_valid, raw_valid = _signed_mcp(self.front, alice_key, self.clock, "tools/list", rpc_id=2)
+        self.assertEqual(st_valid, 200)
+        self.assertEqual(json.loads(raw_valid)["error"]["code"], -32602)
+        alice_new = self.store.receipts(person="alice")[before_alice:]
+        self.assertEqual(len(alice_new), 1)
+        self.assertEqual(alice_new[0]["person"], "alice")
+        self.assertEqual(alice_new[0]["caller"], "laptop")
+        self.assertEqual(alice_new[0]["reason"], "stopped")
+
+        # Global stop via admin CLI makes is_person_active False; lift restores it.
+        self.store.lift_person("alice")
+        self.assertTrue(self.store.is_person_active("alice"))
+        rc, out, err = _run_admin(self.data_dir, "stop", "--json", clock=self.clock)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(json.loads(out)["active"])
+        self.assertFalse(self.store.is_person_active("alice"))
+        rc2, out2, err2 = _run_admin(self.data_dir, "lift", "--json", clock=self.clock)
+        self.assertEqual(rc2, 0, err2)
+        self.assertTrue(json.loads(out2)["active"])
+        self.assertTrue(self.store.is_person_active("alice"))
+
+    # F-09: pending_ops expire & sweep on close/open, symlinked sqlite refused, FrontApp requires origins on non-loopback.
+    def test_30_f09_pending_ops_expiry_restart_symlink_and_frontapp_origins(self) -> None:
+        from core.control import AdmittedOp
+
+        self.store.put_connections("broker", {"connections": [_github_description()]})
+        self.store.add_person("alice")
+        self.store.set_grant(
+            "alice",
+            "github",
+            Grant(principal="alice", provider="github", workspace="org", resources=frozenset({"org/r"})),
+        )
+        alice_key = PrivateKey.generate()
+        self._pair_and_approve(alice_key, "alice", "laptop")
+
+        # 1. Stale admission (> MAX_FRAME_AGE_S) cannot be released.
+        gen = self.store.gates("alice", "laptop").with_grant("github", 1, operation="github_repo_read")
+        op = AdmittedOp(provider="github", operation="github_repo_read", grant_version=1)
+        ref1 = self.store.admit(gen, op)
+        self.clock.advance(ports.MAX_FRAME_AGE_S + 1)
+        with self.assertRaises(Denied):
+            self.store.release(ref1, gen)
+
+        # 2. Leftover pending admission is aborted across close/reopen and cannot be released.
+        ref2 = self.store.admit(gen, op)
+        self.front.stop()
+        self.store.close()
+        with LicitStore(self.db_path, clock=self.clock) as reopened:
+            with self.assertRaises(Denied):
+                reopened.release(ref2, gen)
+
+            # 3. Old terminal pending_ops rows (> 1 hour) are pruned on open.
+            self.clock.advance(4000)
+            reopened.close()
+        with LicitStore(self.db_path, clock=self.clock):
+            raw = sqlite3.connect(str(self.db_path))
+            try:
+                cnt = int(raw.execute("SELECT COUNT(*) FROM pending_ops").fetchone()[0])
+            finally:
+                raw.close()
+            self.assertEqual(cnt, 0)
+
+        # 4. Symlinked front.sqlite is refused without touching target.
+        with tempfile.TemporaryDirectory() as sym_tmp:
+            victim = Path(sym_tmp) / "victim.sqlite"
+            victim.write_bytes(b"untouched")
+            os.chmod(victim, 0o600)
+            link_path = Path(sym_tmp) / "front.sqlite"
+            os.symlink(victim, link_path)
+            with self.assertRaises(ValueError):
+                LicitStore(link_path, clock=self.clock)
+            self.assertEqual(victim.read_bytes(), b"untouched")
+
+            dangling = Path(sym_tmp) / "dangling.sqlite"
+            os.symlink(Path(sym_tmp) / "nonexistent.sqlite", dangling)
+            with self.assertRaises(ValueError):
+                LicitStore(dangling, clock=self.clock)
+
+        # 5. FrontApp refuses allow_non_loopback=True without explicit origins.
+        with tempfile.TemporaryDirectory() as f_tmp:
+            f_store = LicitStore(Path(f_tmp) / "front.sqlite", clock=self.clock)
+            try:
+                rec = AdmissionRecorder(f_store)
+                gw = Gateway(
+                    control=rec,
+                    catalog=f_store.catalog(),
+                    broker=broker_callable(_FakeBrokerLink(), rec),
+                    unmapped_reason="unmapped_identity",
+                )
+                ver = DeviceVerifier(f_store, clock=self.clock)
+                with self.assertRaises(ValueError):
+                    FrontApp(
+                        f_store,
+                        gw,
+                        ver,
+                        bind=("0.0.0.0", 0),
+                        allow_non_loopback=True,
+                        origins=None,
+                    )
+                ok_app = FrontApp(
+                    f_store,
+                    gw,
+                    ver,
+                    bind=("0.0.0.0", 0),
+                    allow_non_loopback=True,
+                    origins=["https://licit.example.com"],
+                )
+                self.assertEqual(ok_app.origins, ("https://licit.example.com",))
+            finally:
+                f_store.close()
+
+    # F-11: admin strips --workspace, routes argparse errors to injected stderr without SystemExit, receipt row counter.
+    def test_31_f11_admin_workspace_strip_argparse_stderr_and_receipt_cap(self) -> None:
+        self.store.add_person("alice")
+        rc, _, err = _run_admin(
+            self.data_dir,
+            "grant",
+            "set",
+            "alice",
+            "github",
+            "--workspace",
+            " org ",
+            "--resources",
+            " org/r ",
+            clock=self.clock,
+        )
+        self.assertEqual(rc, 0, err)
+        g = self.store.grant("alice", "github")
+        self.assertIsNotNone(g)
+        assert g is not None
+        self.assertEqual(g[0].workspace, "org")
+        self.assertEqual(g[0].resources, frozenset({"org/r"}))
+
+        # Invalid CLI flags write to injected stderr and return 2 instead of raising SystemExit.
+        out = io.StringIO()
+        err_io = io.StringIO()
+        rc_bad = admin.main(
+            ["--data", str(self.data_dir), "not-a-command"],
+            stdout=out,
+            stderr=err_io,
+            clock=self.clock,
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertTrue(err_io.getvalue())
+
+        # Receipt row count tracked in meta stays accurate across evictions.
+        with tempfile.TemporaryDirectory() as r_tmp:
+            r_db = Path(r_tmp) / "front.sqlite"
+            with LicitStore(r_db, clock=self.clock, max_receipt_rows=4) as rs:
+                rs.add_person("alice")
+                refs = [
+                    rs.receipt(principal="alice", method="tools/list", outcome="allowed", reason=None)
+                    for _ in range(10)
+                ]
+                rows = rs.receipts()
+                self.assertEqual([r["ref"] for r in rows], refs[-4:])
+            raw = sqlite3.connect(str(r_db))
+            try:
+                meta_cnt = int(
+                    raw.execute("SELECT value FROM meta WHERE key = 'receipt_row_count'").fetchone()[0]
+                )
+            finally:
+                raw.close()
+            self.assertEqual(meta_cnt, 4)
 
 
 if __name__ == "__main__":

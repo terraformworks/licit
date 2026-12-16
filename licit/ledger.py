@@ -9,11 +9,14 @@ and operations. It never stores arguments, payloads, results or signatures.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sqlite3
 import stat
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +25,12 @@ from . import signing, wire
 KEEP_AFTER_EXP_S = 60
 DEFAULT_MAX_RECEIPTS = 50_000
 DEFAULT_MAX_REFUSALS_PER_MINUTE = 600
+DEFAULT_PENDING_FLUSH_S = 1.0
+_DEFAULT_LOADED_KEEP_FOR_S = wire.MAX_FRAME_AGE_S + wire.CLOCK_SKEW_S + KEEP_AFTER_EXP_S
 OUTCOMES = frozenset({"ok", "denied", "invalid", "unavailable"})
 _SAFE_KID_RE = re.compile(r"^[0-9a-zA-Z_-]{1,%d}$" % max(64, signing.KEY_ID_HEX))
-_MAX_FIELD_LEN = 128
+MAX_FIELD_LEN = 128
+_MAX_FIELD_LEN = MAX_FIELD_LEN
 
 
 class LedgerUnavailable(RuntimeError):
@@ -80,6 +86,8 @@ class Ledger:
         *,
         max_receipts: int = DEFAULT_MAX_RECEIPTS,
         max_refusals_per_minute: int = DEFAULT_MAX_REFUSALS_PER_MINUTE,
+        mono_clock: Callable[[], float] = time.monotonic,
+        pending_flush_s: float = DEFAULT_PENDING_FLUSH_S,
     ) -> None:
         if not isinstance(path, (str, Path)):
             raise ValueError("ledger path must be a path")
@@ -88,6 +96,15 @@ class Ledger:
             raise ValueError("ledger path must be a regular file path")
         _check_positive_int(max_receipts, "max_receipts")
         _check_positive_int(max_refusals_per_minute, "max_refusals_per_minute")
+        if not callable(mono_clock):
+            raise ValueError("mono_clock must be callable")
+        if (
+            isinstance(pending_flush_s, bool)
+            or not isinstance(pending_flush_s, (int, float))
+            or not math.isfinite(pending_flush_s)
+            or pending_flush_s <= 0
+        ):
+            raise ValueError("pending_flush_s must be a positive finite number")
 
         target = Path(raw)
         _open_or_verify_file(target)
@@ -95,11 +112,17 @@ class Ledger:
         self._path = target
         self._max_receipts = max_receipts
         self._max_refusals_per_minute = max_refusals_per_minute
+        self._mono_clock = mono_clock
+        self._mono_start = float(mono_clock())
+        self._pending_flush_s = float(pending_flush_s)
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._mono_keep_until: dict[str, float] = {}
         self._refusal_minute: int | None = None
-        self._refusal_minute_count = 0
+        self._refusal_bucket_counts: dict[tuple[str, bool], int] = {}
         self._pending_refusals: dict[str, int] = {}
+        self._last_flush_mono = self._mono_start
+        self._flush_timer: threading.Timer | None = None
 
         try:
             conn = sqlite3.connect(
@@ -120,14 +143,22 @@ class Ledger:
                     is not None
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TABLE IF NOT EXISTS claims (
                         ref TEXT PRIMARY KEY,
                         exp INTEGER NOT NULL,
-                        keep_until INTEGER NOT NULL
+                        keep_until INTEGER NOT NULL,
+                        keep_for INTEGER NOT NULL DEFAULT {_DEFAULT_LOADED_KEEP_FOR_S}
                     )
                     """
                 )
+                claim_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(claims)").fetchall()
+                }
+                if "keep_for" not in claim_cols:
+                    conn.execute(
+                        f"ALTER TABLE claims ADD COLUMN keep_for INTEGER NOT NULL DEFAULT {_DEFAULT_LOADED_KEEP_FOR_S}"
+                    )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_claims_keep_until ON claims(keep_until)"
                 )
@@ -150,10 +181,21 @@ class Ledger:
                     "CREATE INDEX IF NOT EXISTS idx_receipts_kind_reason ON receipts(kind, reason)"
                 )
                 conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_receipts_kind_seq ON receipts(kind, seq)"
+                )
+                conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS refusal_counts (
                         reason TEXT PRIMARY KEY,
                         total INTEGER NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS meta (
+                        k TEXT PRIMARY KEY,
+                        v INTEGER NOT NULL
                     )
                     """
                 )
@@ -166,7 +208,20 @@ class Ledger:
                         GROUP BY reason
                         """
                     )
-                self._trim_receipts_locked(conn)
+                for kind in ("op", "refusal"):
+                    meta_key = self._meta_row_key(kind)
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM receipts WHERE kind = ?", (kind,)
+                    ).fetchone()
+                    count = int(row[0]) if row is not None else 0
+                    conn.execute(
+                        """
+                        INSERT INTO meta (k, v) VALUES (?, ?)
+                        ON CONFLICT(k) DO UPDATE SET v = excluded.v
+                        """,
+                        (meta_key, count),
+                    )
+                    self._trim_kind_locked(conn, kind, inserted=0)
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -188,13 +243,64 @@ class Ledger:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def _trim_receipts_locked(self, conn: sqlite3.Connection) -> None:
-        row = conn.execute(
-            "SELECT seq FROM receipts ORDER BY seq DESC LIMIT 1 OFFSET ?",
-            (self._max_receipts - 1,),
-        ).fetchone()
-        if row is not None:
-            conn.execute("DELETE FROM receipts WHERE seq < ?", (row[0],))
+    @staticmethod
+    def _meta_row_key(kind: str) -> str:
+        return "op_rows" if kind == "op" else "refusal_rows"
+
+    def _trim_kind_locked(self, conn: sqlite3.Connection, kind: str, *, inserted: int) -> None:
+        meta_key = self._meta_row_key(kind)
+        row = conn.execute("SELECT v FROM meta WHERE k = ?", (meta_key,)).fetchone()
+        if row is None:
+            cnt = conn.execute("SELECT COUNT(*) FROM receipts WHERE kind = ?", (kind,)).fetchone()
+            total = int(cnt[0]) if cnt is not None else 0
+        else:
+            total = int(row[0]) + inserted
+        if total > self._max_receipts:
+            excess = total - self._max_receipts
+            cur = conn.execute(
+                """
+                DELETE FROM receipts
+                WHERE seq IN (
+                    SELECT seq FROM receipts WHERE kind = ? ORDER BY seq ASC LIMIT ?
+                )
+                """,
+                (kind, excess),
+            )
+            total = max(0, total - cur.rowcount)
+        conn.execute(
+            """
+            INSERT INTO meta (k, v) VALUES (?, ?)
+            ON CONFLICT(k) DO UPDATE SET v = excluded.v
+            """,
+            (meta_key, total),
+        )
+
+    def _cancel_flush_timer_locked(self) -> None:
+        timer = self._flush_timer
+        if timer is not None:
+            self._flush_timer = None
+            timer.cancel()
+
+    def _arm_flush_timer_locked(self, mono_now: float) -> None:
+        if self._flush_timer is not None:
+            return
+        elapsed = max(0.0, mono_now - self._last_flush_mono)
+        delay = max(0.01, self._pending_flush_s - elapsed)
+        timer = threading.Timer(delay, self._background_flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def _background_flush(self) -> None:
+        with self._lock:
+            self._flush_timer = None
+            conn = self._conn
+            if conn is None or not self._pending_refusals:
+                return
+            try:
+                self._flush_pending_tx_locked(conn)
+            except sqlite3.Error:
+                return
 
     def _add_counts_locked(self, conn: sqlite3.Connection, deltas: dict[str, int]) -> None:
         for reason, delta in deltas.items():
@@ -209,6 +315,7 @@ class Ledger:
 
     def _flush_pending_tx_locked(self, conn: sqlite3.Connection) -> None:
         if not self._pending_refusals:
+            self._cancel_flush_timer_locked()
             return
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -221,9 +328,12 @@ class Ledger:
                 pass
             raise
         self._pending_refusals.clear()
+        self._cancel_flush_timer_locked()
+        self._last_flush_mono = float(self._mono_clock())
 
     def close(self) -> None:
         with self._lock:
+            self._cancel_flush_timer_locked()
             conn = self._conn
             self._conn = None
             if conn is not None:
@@ -242,21 +352,45 @@ class Ledger:
         return self._conn
 
     def claim(self, ref: str, exp: int, now: int) -> bool:
-        """Atomically record `ref`. True on first claim, False on replay."""
+        """Atomically record `ref`. True on first claim, False on replay or expired."""
         _check_short_text(ref, "ref")
         _check_positive_int(exp, "exp")
         _check_positive_int(now, "now")
-        keep_until = exp + KEEP_AFTER_EXP_S
 
         with self._lock:
             conn = self._conn_or_raise()
+            if now >= exp:
+                return False
+            mono_now = float(self._mono_clock())
+            keep_until = exp + KEEP_AFTER_EXP_S
+            keep_for = (exp - now) + KEEP_AFTER_EXP_S
+            to_delete: list[str] = []
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    conn.execute("DELETE FROM claims WHERE keep_until < ?", (now,))
+                    candidates = conn.execute(
+                        "SELECT ref, keep_for FROM claims WHERE keep_until < ?", (now,)
+                    ).fetchall()
+                    for c_ref, c_keep_for in candidates:
+                        mono_exp = self._mono_keep_until.get(c_ref)
+                        if mono_exp is None:
+                            mono_exp = self._mono_start + float(
+                                max(int(c_keep_for), KEEP_AFTER_EXP_S)
+                            )
+                        if mono_now > mono_exp:
+                            to_delete.append(str(c_ref))
+                    for i in range(0, len(to_delete), 500):
+                        chunk = to_delete[i : i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        conn.execute(
+                            f"DELETE FROM claims WHERE ref IN ({placeholders})", chunk
+                        )
                     cur = conn.execute(
-                        "INSERT OR IGNORE INTO claims (ref, exp, keep_until) VALUES (?, ?, ?)",
-                        (ref, exp, keep_until),
+                        """
+                        INSERT OR IGNORE INTO claims (ref, exp, keep_until, keep_for)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (ref, exp, keep_until, keep_for),
                     )
                     claimed = cur.rowcount == 1
                     conn.execute("COMMIT")
@@ -266,12 +400,16 @@ class Ledger:
                     except sqlite3.Error:
                         pass
                     raise
-                return claimed
             except sqlite3.Error:
                 raise LedgerUnavailable("ledger unavailable") from None
+            for c_ref in to_delete:
+                self._mono_keep_until.pop(c_ref, None)
+            if claimed:
+                self._mono_keep_until[ref] = mono_now + float(keep_for)
+            return claimed
 
     def refuse(self, reason: str, *, kid: str | None, now: int) -> None:
-        """Append one masked refusal receipt, bounded by per-minute and total caps."""
+        """Append one masked refusal receipt, bounded per bucket and trimmed separately from ops."""
         if not isinstance(reason, str) or reason not in wire.REFUSALS:
             raise ValueError(f"unknown refusal reason: {reason!r}")
         if kid is not None and (not isinstance(kid, str) or _SAFE_KID_RE.fullmatch(kid) is None):
@@ -279,14 +417,23 @@ class Ledger:
         _check_positive_int(now, "now")
 
         minute = now // 60
+        bucket = (reason, kid is not None)
         with self._lock:
             conn = self._conn_or_raise()
-            if self._refusal_minute != minute:
+            if self._refusal_minute is None or minute > self._refusal_minute:
                 self._refusal_minute = minute
-                self._refusal_minute_count = 0
+                self._refusal_bucket_counts.clear()
 
-            if self._refusal_minute_count >= self._max_refusals_per_minute:
+            if self._refusal_bucket_counts.get(bucket, 0) >= self._max_refusals_per_minute:
                 self._pending_refusals[reason] = self._pending_refusals.get(reason, 0) + 1
+                mono_now = float(self._mono_clock())
+                if mono_now - self._last_flush_mono >= self._pending_flush_s:
+                    try:
+                        self._flush_pending_tx_locked(conn)
+                    except sqlite3.Error:
+                        raise LedgerUnavailable("ledger unavailable") from None
+                else:
+                    self._arm_flush_timer_locked(mono_now)
                 return
 
             deltas = dict(self._pending_refusals)
@@ -299,7 +446,7 @@ class Ledger:
                         (now, reason, kid),
                     )
                     self._add_counts_locked(conn, deltas)
-                    self._trim_receipts_locked(conn)
+                    self._trim_kind_locked(conn, "refusal", inserted=1)
                     conn.execute("COMMIT")
                 except Exception:
                     try:
@@ -310,7 +457,9 @@ class Ledger:
             except sqlite3.Error:
                 raise LedgerUnavailable("ledger unavailable") from None
             self._pending_refusals.clear()
-            self._refusal_minute_count += 1
+            self._cancel_flush_timer_locked()
+            self._last_flush_mono = float(self._mono_clock())
+            self._refusal_bucket_counts[bucket] = self._refusal_bucket_counts.get(bucket, 0) + 1
 
     def record(
         self,
@@ -343,7 +492,7 @@ class Ledger:
                     )
                     if self._pending_refusals:
                         self._add_counts_locked(conn, self._pending_refusals)
-                    self._trim_receipts_locked(conn)
+                    self._trim_kind_locked(conn, "op", inserted=1)
                     conn.execute("COMMIT")
                 except Exception:
                     try:
@@ -353,7 +502,10 @@ class Ledger:
                     raise
             except sqlite3.Error:
                 raise LedgerUnavailable("ledger unavailable") from None
-            self._pending_refusals.clear()
+            if self._pending_refusals:
+                self._pending_refusals.clear()
+                self._cancel_flush_timer_locked()
+                self._last_flush_mono = float(self._mono_clock())
 
     def counts(self) -> dict[str, int]:
         """Return total refusal counts grouped by reason."""

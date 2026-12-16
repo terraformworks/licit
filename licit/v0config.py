@@ -14,6 +14,7 @@ import json
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_CONFIG_PATH = "/etc/licit/config.json"
 EDGE_HEADER = "x-licit-edge"
@@ -73,18 +74,52 @@ class V0Config:
         return f"http://127.0.0.1:{self.oauth_port}"
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MIN_EDGE_SECRET = 16
+
+
+def _origin_kind(origin: object) -> str | None:
+    """"https", "loopback" (http on this computer), or None for anything else."""
+    if not isinstance(origin, str):
+        return None
+    try:
+        parts = urlsplit(origin)
+        parts.port  # noqa: B018 - raises ValueError for a bad port
+    except ValueError:
+        return None
+    if parts.username or parts.password or not parts.hostname:
+        return None
+    if parts.scheme == "https":
+        return "https"
+    if parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS:
+        return "loopback"
+    return None
+
+
 def from_dict(raw: dict) -> V0Config:
+    if not isinstance(raw, dict):
+        raise ValueError("config must be a JSON object")
     fields = {f for f in V0Config.__dataclass_fields__}
     unknown = set(raw) - fields
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
-    cfg = V0Config(**raw)
+    try:
+        cfg = V0Config(**raw)
+    except TypeError:
+        raise ValueError("config is missing a setting") from None
     if cfg.mode not in ("aws", "dev"):
         raise ValueError("mode must be 'aws' or 'dev'")
-    if not cfg.public_origin.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+    kind = _origin_kind(cfg.public_origin)
+    if kind is None:
         raise ValueError("public_origin must be https, or loopback http in dev")
-    if cfg.mode == "aws" and not cfg.edge_secret:
-        raise ValueError("edge_secret is required in aws mode")
+    if cfg.mode == "aws":
+        if kind != "https":
+            raise ValueError("public_origin must be https in aws mode")
+        if not isinstance(cfg.edge_secret, str) or len(cfg.edge_secret) < MIN_EDGE_SECRET:
+            raise ValueError("edge_secret is required in aws mode and must be long")
+    elif cfg.console_bind not in LOOPBACK_HOSTS:
+        # dev mode has no edge check, so its console must not face the network
+        raise ValueError("console_bind must be loopback in dev mode")
     return cfg
 
 

@@ -97,6 +97,10 @@ class FakeSafe:
         return SlotState(slot=slot, is_set=True, owner=item[1], updated_at=item[2])
 
 
+class _BacklogThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 class FakeVendorServer:
     """Thread-backed loopback HTTP server speaking OAuth 2.1 and MCP."""
 
@@ -118,6 +122,11 @@ class FakeVendorServer:
         legacy_mode: bool = False,
         reject_all_versions: bool = False,
         initial_access_value: str | None = None,
+        scopes_supported: list[str] | tuple[str, ...] = ("read",),
+        iss_supported: bool = True,
+        omit_prm_resource: bool = False,
+        omit_pkce_methods: bool = False,
+        fail_tools_list: bool = False,
     ) -> None:
         self.tools: list[dict[str, Any]] = list(tools or [])
         self.tool_handler = tool_handler or self._default_tool_handler
@@ -133,6 +142,11 @@ class FakeVendorServer:
         self.page_size = page_size
         self.legacy_mode = legacy_mode
         self.reject_all_versions = reject_all_versions
+        self.scopes_supported = list(scopes_supported)
+        self.iss_supported = iss_supported
+        self.omit_prm_resource = omit_prm_resource
+        self.omit_pkce_methods = omit_pkce_methods
+        self.fail_tools_list = fail_tools_list
 
         self._lock = threading.RLock()
         self._cimd_docs: dict[str, dict[str, Any]] = {}
@@ -145,8 +159,11 @@ class FakeVendorServer:
         self.tool_calls: list[tuple[str, dict[str, Any]]] = []
         self.refresh_count = 0
         self.mcp_auth_attempts = 0
+        self.exchange_posts = 0
+        self.exchange_auth_headers: list[str] = []
+        self.total_http_requests = 0
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self._httpd = _BacklogThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self.port = int(self._httpd.server_address[1])
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
@@ -179,6 +196,21 @@ class FakeVendorServer:
 
     def __exit__(self, *_: Any) -> None:
         self.close()
+
+    def register_pre_registered(
+        self,
+        client_id: str,
+        redirect_uris: list[str],
+        client_cred: str | None = None,
+        auth_method: str = "client_secret_basic",
+    ) -> None:
+        with self._lock:
+            self._clients[client_id] = _RegisteredClient(
+                client_id=client_id,
+                redirect_uris=list(redirect_uris),
+                client_cred=client_cred,
+                auth_method=auth_method,
+            )
 
     def register_cimd(self, url: str, doc: dict[str, Any]) -> None:
         with self._lock:
@@ -290,6 +322,8 @@ class FakeVendorServer:
                 return self.rfile.read(length) if length > 0 else b""
 
             def do_GET(self) -> None:
+                with outer._lock:
+                    outer.total_http_requests += 1
                 if outer.redirect_target is not None:
                     self.send_response(302)
                     self.send_header("Location", outer.redirect_target)
@@ -301,14 +335,13 @@ class FakeVendorServer:
                     "/.well-known/oauth-protected-resource",
                 }
                 if self.path in prm_paths:
-                    self._send_json(
-                        200,
-                        {
-                            "resource": outer.mcp_url,
-                            "authorization_servers": [outer.issuer],
-                            "scopes_supported": ["read"],
-                        },
-                    )
+                    prm_doc: dict[str, Any] = {
+                        "authorization_servers": [outer.issuer],
+                        "scopes_supported": list(outer.scopes_supported),
+                    }
+                    if not outer.omit_prm_resource:
+                        prm_doc["resource"] = outer.mcp_url
+                    self._send_json(200, prm_doc)
                     return
 
                 expected_as_paths = (
@@ -331,14 +364,15 @@ class FakeVendorServer:
                             outer.override_exchange_endpoint
                             or f"{outer.issuer}/oauth/exchange"
                         ),
-                        "code_challenge_methods_supported": ["S256"],
-                        "authorization_response_iss_parameter_supported": True,
+                        "authorization_response_iss_parameter_supported": outer.iss_supported,
                         "client_id_metadata_document_supported": outer.cimd_supported,
                         "token_endpoint_auth_methods_supported": [
                             "client_secret_basic",
                             "none",
                         ],
                     }
+                    if not outer.omit_pkce_methods:
+                        meta["code_challenge_methods_supported"] = ["S256"]
                     if outer.dcr_supported:
                         meta["registration_endpoint"] = f"{outer.issuer}/register"
                     self._send_json(200, meta)
@@ -347,6 +381,8 @@ class FakeVendorServer:
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self) -> None:
+                with outer._lock:
+                    outer.total_http_requests += 1
                 if outer.redirect_target is not None:
                     self.send_response(302)
                     self.send_header("Location", outer.redirect_target)
@@ -421,6 +457,11 @@ class FakeVendorServer:
                     return cid
 
             def _handle_exchange(self, raw: bytes) -> None:
+                with outer._lock:
+                    outer.exchange_posts += 1
+                    hdr = self.headers.get("Authorization")
+                    if hdr is not None:
+                        outer.exchange_auth_headers.append(hdr)
                 form = dict(
                     urllib.parse.parse_qsl(raw.decode("utf-8"), keep_blank_values=True)
                 )
@@ -491,13 +532,14 @@ class FakeVendorServer:
 
             def _send_unauthorized(self) -> None:
                 if outer.omit_www_authenticate_metadata:
-                    chal = 'Bearer realm="fake", scope="read"'
+                    chal = 'Bearer realm="fake"'
                 else:
                     prm = (
                         outer.override_resource_metadata_url
                         or f"{outer.base_url}/.well-known/oauth-protected-resource/mcp"
                     )
-                    chal = f'Bearer realm="fake", resource_metadata="{prm}", scope="read"'
+                    scope_str = " ".join(outer.scopes_supported)
+                    chal = f'Bearer realm="fake", resource_metadata="{prm}", scope="{scope_str}"'
                 self._send_json(
                     401,
                     {"error": "unauthorized"},
@@ -648,6 +690,9 @@ class FakeVendorServer:
                     return
 
                 if method == "tools/list":
+                    if outer.fail_tools_list:
+                        self._send_json(500, {"error": "upstream_tools_list_failure"})
+                        return
                     start = int(params.get("cursor", "0")) if params.get("cursor") else 0
                     with outer._lock:
                         snapshot = list(outer.tools)

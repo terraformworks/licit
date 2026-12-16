@@ -17,10 +17,12 @@ import re
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self
 
+from connectors.base import Unavailable
 from core.control import RateLimiter
 
 from . import devices, ports, signing, wire
@@ -30,6 +32,9 @@ MAX_MCP_BYTES = 64 * 1024
 MAX_PAIR_BYTES = 1024
 DEFAULT_PAIR_RATE_REQUESTS = 10
 DEFAULT_PAIR_RATE_WINDOW_S = 60.0
+DEFAULT_PAIR_STATUS_RATE_REQUESTS = 30
+DEFAULT_PAIR_STATUS_RATE_WINDOW_S = 60.0
+_MAX_STATUS_BUCKETS = 256
 
 _EMPTY_JSON = b"{}"
 _HEALTHZ_BODY = b'{"ok":true}'
@@ -81,6 +86,44 @@ class _QuietThreadingHTTPServer6(_QuietThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
+class _DeviceRateLimiter:
+    """Bounded per-device sliding-window rate limiter for `/pair/status` (F-04)."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int,
+        window_seconds: float,
+        clock: Callable[[], float],
+    ) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, device_id: str) -> bool:
+        now = float(self._clock())
+        cutoff = now - self._window_seconds
+        with self._lock:
+            if len(self._hits) >= _MAX_STATUS_BUCKETS and device_id not in self._hits:
+                stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
+                for k in stale:
+                    del self._hits[k]
+                if len(self._hits) >= _MAX_STATUS_BUCKETS:
+                    return False
+            bucket = self._hits.get(device_id)
+            if bucket is None:
+                bucket = deque()
+                self._hits[device_id] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._max_requests:
+                return False
+            bucket.append(now)
+            return True
+
+
 class FrontApp:
     """Licit HTTP front server."""
 
@@ -96,6 +139,8 @@ class FrontApp:
         clock: Callable[[], float] = time.time,
         pair_rate_limit_requests: int = DEFAULT_PAIR_RATE_REQUESTS,
         pair_rate_limit_window_s: float = DEFAULT_PAIR_RATE_WINDOW_S,
+        pair_status_rate_limit_requests: int = DEFAULT_PAIR_STATUS_RATE_REQUESTS,
+        pair_status_rate_limit_window_s: float = DEFAULT_PAIR_STATUS_RATE_WINDOW_S,
         max_mcp_bytes: int = MAX_MCP_BYTES,
         max_pair_bytes: int = MAX_PAIR_BYTES,
     ) -> None:
@@ -120,6 +165,8 @@ class FrontApp:
             raise ValueError("bind must be a (host, port) tuple")
         if not allow_non_loopback and not _is_loopback(bind[0]):
             raise ValueError("non-loopback bind requires allow_non_loopback=True")
+        if (allow_non_loopback or not _is_loopback(bind[0])) and origins is None:
+            raise ValueError("non-loopback bind requires explicit origins")
         if not callable(clock):
             raise TypeError("clock must be callable")
         if type(max_mcp_bytes) is not int or max_mcp_bytes <= 0:
@@ -134,6 +181,17 @@ class FrontApp:
             or pair_rate_limit_window_s <= 0
         ):
             raise ValueError("pair_rate_limit_window_s must be positive")
+        if (
+            type(pair_status_rate_limit_requests) is not int
+            or pair_status_rate_limit_requests <= 0
+        ):
+            raise ValueError("pair_status_rate_limit_requests must be a positive integer")
+        if (
+            isinstance(pair_status_rate_limit_window_s, bool)
+            or not isinstance(pair_status_rate_limit_window_s, (int, float))
+            or pair_status_rate_limit_window_s <= 0
+        ):
+            raise ValueError("pair_status_rate_limit_window_s must be positive")
 
         explicit_origins = None if origins is None else _normalize_origins(origins)
 
@@ -150,6 +208,11 @@ class FrontApp:
         self._pair_limiter = RateLimiter(
             max_requests=pair_rate_limit_requests,
             window_seconds=float(pair_rate_limit_window_s),
+            clock=clock,
+        )
+        self._pair_status_limiter = _DeviceRateLimiter(
+            max_requests=pair_status_rate_limit_requests,
+            window_seconds=float(pair_status_rate_limit_window_s),
             clock=clock,
         )
 
@@ -273,11 +336,19 @@ class FrontApp:
             caller = None
 
         if not isinstance(caller, ports.Caller):
-            self._record_unverified(self._verifier_reason())
+            reason = self._verifier_reason()
+            if reason == "unavailable":
+                return 503, _EMPTY_JSON
+            if reason == "nonce_cache_full":
+                self._record_unverified(reason)
+                return 503, _EMPTY_JSON
+            self._record_unverified(reason)
             return 401, _EMPTY_JSON
 
         try:
             reply = self._gateway.handle(caller, body, headers)
+        except Unavailable:
+            return 503, _EMPTY_JSON
         except Exception:  # noqa: BLE001 - never leak internal errors
             return 500, _EMPTY_JSON
 
@@ -319,7 +390,7 @@ class FrontApp:
             )
         except devices.PairingRateLimited:
             return 429, _EMPTY_JSON
-        except devices.PairingFull:
+        except (devices.PairingFull, Unavailable):
             return 503, _EMPTY_JSON
         except (devices.PairingError, ValueError):
             return 400, _EMPTY_JSON
@@ -338,6 +409,14 @@ class FrontApp:
             self._record_unverified("malformed")
             return 401, _EMPTY_JSON
 
+        raw_dev = headers.get(wire.HEADER_DEVICE)
+        if (
+            isinstance(raw_dev, str)
+            and wire._KID_RE.fullmatch(raw_dev) is not None
+            and not self._pair_status_limiter.allow(raw_dev)
+        ):
+            return 429, _EMPTY_JSON
+
         req = ports.Request(method="POST", path="/pair/status", headers=headers, body=body)
         status_fn = getattr(self._verifier, "verify_pairing_status", None)
         approved: bool | None = None
@@ -354,7 +433,13 @@ class FrontApp:
                 approved = None
 
         if approved is None:
-            self._record_unverified(self._verifier_reason())
+            reason = self._verifier_reason()
+            if reason == "unavailable":
+                return 503, _EMPTY_JSON
+            if reason == "nonce_cache_full":
+                self._record_unverified(reason)
+                return 503, _EMPTY_JSON
+            self._record_unverified(reason)
             return 401, _EMPTY_JSON
         return 200, _encode_json({"approved": bool(approved)})
 

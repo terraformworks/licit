@@ -21,10 +21,11 @@ import weakref
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
+from connectors.base import Unavailable
 from core.control import RateLimiter
 
 from . import ports, signing, wire
-from .store import LicitStore, valid_caller_name
+from .store import LicitStore, valid_caller_name, valid_person_name
 
 # 31 characters: digits 2-9 and uppercase A-Z without 0/O or 1/I/L.
 PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -32,10 +33,12 @@ PAIRING_CODE_LEN = 8
 PAIRING_TTL_S = 600
 MAX_PENDING_PAIRINGS = 20
 MAX_WRONG_APPROVALS = 5
+MAX_GLOBAL_WRONG_APPROVALS = 25
 APPROVAL_LOCKOUT_S = 60
 MAX_LABEL_LEN = 64
 
 DEFAULT_MAX_NONCES = 10_000
+DEFAULT_MAX_PENDING_NONCES = 500
 DEFAULT_PAIR_RATE_REQUESTS = 25
 DEFAULT_PAIR_RATE_WINDOW_S = 60.0
 
@@ -173,7 +176,7 @@ def approve(
         raise TypeError("store must be a LicitStore")
     if not callable(clock):
         raise TypeError("clock must be callable")
-    if not ports.valid_person(person):
+    if not valid_person_name(person):
         raise ValueError("bad person name")
     if not valid_caller_name(caller_name):
         raise ValueError("bad caller name")
@@ -187,6 +190,7 @@ def approve(
         now=now,
         max_failures=MAX_WRONG_APPROVALS,
         lockout_s=APPROVAL_LOCKOUT_S,
+        max_global_failures=MAX_GLOBAL_WRONG_APPROVALS,
     )
     if status == "locked":
         raise PairingLocked("approvals temporarily locked")
@@ -215,6 +219,7 @@ class DeviceVerifier:
         *,
         origins: Collection[str] | None = None,
         max_nonces: int = DEFAULT_MAX_NONCES,
+        max_pending_nonces: int = DEFAULT_MAX_PENDING_NONCES,
     ) -> None:
         if not isinstance(store, LicitStore):
             raise TypeError("store must be a LicitStore")
@@ -222,10 +227,13 @@ class DeviceVerifier:
             raise TypeError("clock must be callable")
         if type(max_nonces) is not int or max_nonces <= 0:
             raise ValueError("max_nonces must be a positive integer")
+        if type(max_pending_nonces) is not int or max_pending_nonces <= 0:
+            raise ValueError("max_pending_nonces must be a positive integer")
 
         self._store = store
         self._clock = clock
         self._max_nonces = max_nonces
+        self._max_pending_nonces = max_pending_nonces
         self._origins: tuple[str, ...] | None = (
             None if origins is None else _normalize_origins(origins)
         )
@@ -302,7 +310,7 @@ class DeviceVerifier:
             nonlocal lookup_state
             state, pub = self._store.get_device_state(device_id, now=now)
             lookup_state = state
-            if state == "active":
+            if state in ("active", "stopped"):
                 return pub
             if allow_pending and state == "pending":
                 return pub
@@ -318,12 +326,13 @@ class DeviceVerifier:
                 origins=active_origins,
                 now=now,
             )
+        except Unavailable:
+            self._local.last_reason = "unavailable"
+            return None
         except wire.Refused as exc:
             if exc.reason == "unknown_key":
                 if lookup_state == "pending":
                     self._local.last_reason = "unapproved"
-                elif lookup_state == "stopped":
-                    self._local.last_reason = "stopped"
                 else:
                     self._local.last_reason = "unknown_key"
             else:
@@ -333,14 +342,20 @@ class DeviceVerifier:
             self._local.last_reason = "malformed"
             return None
 
+        nonce_pool = "pending" if lookup_state == "pending" else "approved"
+        nonce_cap = self._max_pending_nonces if nonce_pool == "pending" else self._max_nonces
         try:
             nonce_err = self._store.claim_device_nonce(
                 verified.device,
                 verified.nonce,
                 hold_until=verified.hold_until,
                 now=now,
-                max_nonces=self._max_nonces,
+                max_nonces=nonce_cap,
+                pool=nonce_pool,
             )
+        except Unavailable:
+            self._local.last_reason = "unavailable"
+            return None
         except Exception:  # noqa: BLE001 - fail closed if SQLite fails
             self._local.last_reason = "malformed"
             return None
@@ -352,7 +367,7 @@ class DeviceVerifier:
         return verified.device, lookup_state
 
     def verify(self, request: ports.Request) -> ports.Caller | None:
-        """Verify an approved, active device request. Never raises."""
+        """Verify an approved device request (gates enforce stops). Never raises."""
         try:
             checked = self._verify_inner(request, allow_pending=False)
             if checked is None:
@@ -370,6 +385,9 @@ class DeviceVerifier:
             if checked is None:
                 return None
             _, state = checked
+            if state == "stopped":
+                self._local.last_reason = "stopped"
+                return None
             return state == "active"
         except Exception:  # noqa: BLE001 - verifier must never raise
             self._local.last_reason = "malformed"

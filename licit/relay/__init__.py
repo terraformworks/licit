@@ -10,7 +10,9 @@ from .catalog import (
     HeldTool,
     RelayGatewayCatalog,
     RelayToolRecord,
+    has_unsafe_forbidden_key,
     tool_pin,
+    validate_against_vendor_schema,
 )
 from .connect import (
     ConnectError,
@@ -22,6 +24,7 @@ from .connect import (
     disconnect,
     finish_connect,
     relist,
+    slot_for_connection,
 )
 from .engine import CONTROL_ACTIONS, RelayConnectionState, RelayEngine
 from .importer import (
@@ -39,6 +42,7 @@ from .mcp_client import (
     UnsupportedServerError,
 )
 from .oauth import (
+    MAX_PENDING_PER_PERSON,
     ManualClientRequiredError,
     OAuthError,
     OAuthManager,
@@ -58,6 +62,7 @@ __all__ = [
     "ARG_PREFIX",
     "CONTROL_ACTIONS",
     "DEFAULT_PARAM_MAX_LEN",
+    "MAX_PENDING_PER_PERSON",
     "RENAMABLE_FORBIDDEN_KEYS",
     "STAYS_LOCAL",
     "VENDORS_SHA256",
@@ -94,8 +99,11 @@ __all__ = [
     "find_local_servers",
     "find_remote_servers",
     "finish_connect",
+    "has_unsafe_forbidden_key",
     "inspect_mcp_settings",
     "load_vendors",
     "relist",
+    "slot_for_connection",
     "tool_pin",
+    "validate_against_vendor_schema",
 ]

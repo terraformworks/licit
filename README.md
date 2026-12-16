@@ -4,7 +4,7 @@ One connection between your AI agents and all your tools. Your keys stay in your
 
 You host Licit yourself. Nobody else can reach it.
 
-**Status: v0.1, December 2026.** Read-only tools. No licence has been chosen yet.
+**Status: v0.2, December 2026.** Read-only tools. No licence has been chosen yet.
 
 ## Try it on your own computer
 
@@ -15,8 +15,6 @@ uv run --no-project --with cryptography==51.0.1 python -m licit.dev up
 It starts Licit and opens the dashboard with a one-time link to set your password. This mode runs everything as you, on one computer. It is for trying Licit. Keys here are not protected from other programs you run.
 
 ## Install it in your own AWS account
-
-**Paused on 16 Dec 2026.** A review found that the first installer sent data over an unencrypted hop inside AWS. The install is switched off until that is fixed. Do not use an old copy of the template.
 
 Open the setup page and press **Launch on AWS**: <https://terraformworks.github.io/licit/start/>
 
@@ -61,5 +59,6 @@ uv run --no-project --with cryptography==51.0.1 python -m unittest discover -s .
 - Sign-in is email and password, not passkeys.
 - Tools are read-only.
 - A pasted key passes through the dashboard's memory on its way to the vault. It is never stored or logged outside the vault.
+- Between AWS's web address and the server, traffic is plain HTTP inside your own private network. The server has no port open to the internet.
 - One server, one region. On the server the dashboard and the front run as one system user; neither holds a tool key.
 - Connected MCP servers are forgotten when the server restarts.

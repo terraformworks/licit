@@ -7,6 +7,9 @@ Inferred · Licit serve builder (Claude Opus 5.5), 16 Dec 2026. Contract in `lic
 - A connection's slot has the same name as the connection (connection names match the slot
   pattern and never contain "-"). System slots are `system-<word>`.
 - `POST /system/email` sends through Resend with the key in slot `system-resend`.
+- `POST /connections` needs `workspace` and `resources`: they become the connection's ceiling,
+  which the broker enforces on every frame. Private names carry their owner's tag.
+- A slot can be written only for a registered connection or a system slot.
 - Never logs, echoes or returns a key value.
 """
 
@@ -26,7 +29,15 @@ from connectors.base import Unavailable
 
 from .broker import DEFAULT_FACTORIES
 from .connections import ConnectionRegistry
-from .ports import CANARY_SLOT, Connection, valid_connection_name, valid_person, valid_slot
+from .ports import (
+    CANARY_SLOT,
+    Connection,
+    belongs_to,
+    valid_connection_name,
+    valid_person,
+    valid_shared_name,
+    valid_slot,
+)
 
 INTAKE_HEADER = "x-licit-intake"
 MAX_BODY_BYTES = 64 * 1024
@@ -34,6 +45,9 @@ RESEND_URL = "https://api.resend.com/emails"
 DEFAULT_MAIL_FROM = "Licit <onboarding@resend.dev>"
 MAIL_KEY_SLOT = "system-resend"
 MAIL_FROM_SLOT = "system-mail-from"
+SYSTEM_SLOTS = frozenset({MAIL_KEY_SLOT, MAIL_FROM_SLOT})
+MAX_CEILING_RESOURCES = 100
+MAX_CEILING_TEXT = 200
 _EMAIL_RE = re.compile(r"^[^@\s<>,;\"']{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$")
 
 # transport(url, headers, body) -> HTTP status. Tests pass a fake; the default uses urllib.
@@ -54,6 +68,29 @@ def urllib_transport(url: str, headers: dict[str, str], body: bytes) -> int:
             return int(resp.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)
+
+
+def _ceiling(workspace: Any, resources: Any) -> tuple[str, frozenset[str]]:
+    """Check the limits typed when the tool was added. Both are required."""
+    if (
+        not isinstance(workspace, str)
+        or not workspace.strip()
+        or len(workspace) > MAX_CEILING_TEXT
+        or workspace != workspace.strip()
+    ):
+        raise _ApiError(400, "bad_workspace", "Give the workspace this tool is limited to.")
+    if (
+        not isinstance(resources, list)
+        or not resources
+        or len(resources) > MAX_CEILING_RESOURCES
+        or not all(
+            isinstance(r, str) and r.strip() and r == r.strip() and len(r) <= MAX_CEILING_TEXT
+            for r in resources
+        )
+        or len(set(resources)) != len(resources)
+    ):
+        raise _ApiError(400, "bad_resources", "List the repositories or teams this tool is limited to.")
+    return workspace, frozenset(resources)
 
 
 class _ApiError(Exception):
@@ -111,9 +148,21 @@ class Intake:
         if scope == "private":
             if not valid_person(owner):
                 raise _ApiError(400, "bad_owner", "A private tool needs its owner.")
+            # A private connection's name carries its owner's tag (`ports.private_connection_id`),
+            # so two people's private tools can never collide or reveal each other.
+            if not belongs_to(name, owner):
+                raise _ApiError(400, "bad_name", "A private tool's name must carry its owner's tag.")
         else:
             owner = None
-        conn = Connection(name=name, connector=connector, slot=slot_for_connection(name), owner=owner)
+            if not valid_shared_name(name):
+                raise _ApiError(400, "bad_name", "That name is kept for private tools.")
+        workspace, resources = _ceiling(body.get("workspace"), body.get("resources"))
+        # The ceiling is what the broker enforces on every frame, whatever the front signs:
+        # a grant outside this workspace or these resources is refused (`Connection.within_ceiling`).
+        conn = Connection(
+            name=name, connector=connector, slot=slot_for_connection(name), owner=owner,
+            workspace=workspace, allowed_resources=resources,
+        )
         with self._lock:
             if self._registry.get(name) is not None:
                 raise _ApiError(409, "exists", "A tool with that name already exists.")
@@ -143,15 +192,26 @@ class Intake:
             raise _ApiError(400, "bad_owner", "That owner is not valid.")
         if not isinstance(value, str) or not value:
             raise _ApiError(400, "bad_value", "The key is empty or not text.")
-        conn = None
-        if valid_connection_name(name):
-            conn = next((c for c in self._registry.all() if c.slot == name), None)
-        if conn is not None and conn.owner != owner:
-            raise _ApiError(409, "owner_mismatch", "The owner does not match the tool.")
         try:
-            self._writer.put(name, value, owner=owner)
-        except ValueError:
-            raise _ApiError(400, "bad_value", "That key could not be saved. Check it and try again.") from None
+            # Under the same lock as add and remove, so a key can't land in a slot whose
+            # connection is being deleted. Only a registered connection's slot or a
+            # system slot may be written: no orphan keys.
+            with self._lock:
+                if name in SYSTEM_SLOTS:
+                    if owner is not None:
+                        raise _ApiError(400, "bad_owner", "A system slot has no owner.")
+                else:
+                    conn = next((c for c in self._registry.all() if c.slot == name), None)
+                    if conn is None:
+                        raise _ApiError(404, "not_found", "No tool with that name.")
+                    if conn.owner != owner:
+                        raise _ApiError(409, "owner_mismatch", "The owner does not match the tool.")
+                try:
+                    self._writer.put(name, value, owner=owner)
+                except ValueError:
+                    raise _ApiError(
+                        400, "bad_value", "That key could not be saved. Check it and try again."
+                    ) from None
         finally:
             del value
         return {"ok": True}

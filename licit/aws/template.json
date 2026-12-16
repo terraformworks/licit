@@ -1,19 +1,52 @@
 {
   "AWSTemplateFormatVersion": "2010-09-09",
-  "Description": "Licit: one small server with an HTTPS address in front of it. The server downloads a public Licit release, checks its fingerprint and installs itself.",
+  "Description": "Licit: one small server in its own private network, with an HTTPS address in front of it that reaches the server over a private link. No port is open to the internet. The server downloads a public Licit release, checks its fingerprint and installs itself.",
   "Metadata": {
     "AWS::CloudFormation::Interface": {
       "ParameterGroups": [
-        {"Label": {"default": "Your owner link"}, "Parameters": ["OwnerTokenHash"]},
-        {"Label": {"default": "Licit release"}, "Parameters": ["ReleaseUrl", "ReleaseSha256"]},
-        {"Label": {"default": "Server"}, "Parameters": ["InstanceType", "LatestAmi"]}
+        {
+          "Label": {
+            "default": "Your owner link"
+          },
+          "Parameters": [
+            "OwnerTokenHash"
+          ]
+        },
+        {
+          "Label": {
+            "default": "Licit release"
+          },
+          "Parameters": [
+            "ReleaseUrl",
+            "ReleaseSha256"
+          ]
+        },
+        {
+          "Label": {
+            "default": "Server"
+          },
+          "Parameters": [
+            "InstanceType",
+            "LatestAmi"
+          ]
+        }
       ],
       "ParameterLabels": {
-        "OwnerTokenHash": {"default": "Owner link fingerprint"},
-        "ReleaseUrl": {"default": "Release download address"},
-        "ReleaseSha256": {"default": "Release fingerprint (SHA-256)"},
-        "InstanceType": {"default": "Server size"},
-        "LatestAmi": {"default": "Server image"}
+        "OwnerTokenHash": {
+          "default": "Owner link fingerprint"
+        },
+        "ReleaseUrl": {
+          "default": "Release download address"
+        },
+        "ReleaseSha256": {
+          "default": "Release fingerprint (SHA-256)"
+        },
+        "InstanceType": {
+          "default": "Server size"
+        },
+        "LatestAmi": {
+          "default": "Server image"
+        }
       }
     }
   },
@@ -39,7 +72,12 @@
     "InstanceType": {
       "Type": "String",
       "Default": "t4g.small",
-      "AllowedValues": ["t4g.micro", "t4g.small", "t4g.medium", "t4g.large"],
+      "AllowedValues": [
+        "t4g.micro",
+        "t4g.small",
+        "t4g.medium",
+        "t4g.large"
+      ],
       "Description": "Server size (arm64). t4g.small is about US$12 to $16 a month."
     },
     "LatestAmi": {
@@ -49,6 +87,143 @@
     }
   },
   "Resources": {
+    "Network": {
+      "Type": "AWS::EC2::VPC",
+      "Properties": {
+        "CidrBlock": "10.42.0.0/16",
+        "EnableDnsSupport": true,
+        "EnableDnsHostnames": true,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          },
+          {
+            "Key": "Name",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "InternetGateway": {
+      "Type": "AWS::EC2::InternetGateway",
+      "Properties": {
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "GatewayAttachment": {
+      "Type": "AWS::EC2::VPCGatewayAttachment",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "InternetGatewayId": {
+          "Ref": "InternetGateway"
+        }
+      }
+    },
+    "RouteTable": {
+      "Type": "AWS::EC2::RouteTable",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "InternetRoute": {
+      "Type": "AWS::EC2::Route",
+      "DependsOn": "GatewayAttachment",
+      "Properties": {
+        "RouteTableId": {
+          "Ref": "RouteTable"
+        },
+        "DestinationCidrBlock": "0.0.0.0/0",
+        "GatewayId": {
+          "Ref": "InternetGateway"
+        }
+      }
+    },
+    "SubnetA": {
+      "Type": "AWS::EC2::Subnet",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "CidrBlock": "10.42.0.0/24",
+        "AvailabilityZone": {
+          "Fn::Select": [
+            0,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "MapPublicIpOnLaunch": true,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "SubnetARoutes": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Properties": {
+        "SubnetId": {
+          "Ref": "SubnetA"
+        },
+        "RouteTableId": {
+          "Ref": "RouteTable"
+        }
+      }
+    },
+    "SubnetB": {
+      "Type": "AWS::EC2::Subnet",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "CidrBlock": "10.42.1.0/24",
+        "AvailabilityZone": {
+          "Fn::Select": [
+            1,
+            {
+              "Fn::GetAZs": ""
+            }
+          ]
+        },
+        "MapPublicIpOnLaunch": true,
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "SubnetBRoutes": {
+      "Type": "AWS::EC2::SubnetRouteTableAssociation",
+      "Properties": {
+        "SubnetId": {
+          "Ref": "SubnetB"
+        },
+        "RouteTableId": {
+          "Ref": "RouteTable"
+        }
+      }
+    },
     "ServerRole": {
       "Type": "AWS::IAM::Role",
       "Properties": {
@@ -57,33 +232,106 @@
           "Statement": [
             {
               "Effect": "Allow",
-              "Principal": {"Service": "ec2.amazonaws.com"},
+              "Principal": {
+                "Service": "ec2.amazonaws.com"
+              },
               "Action": "sts:AssumeRole"
             }
           ]
         },
         "ManagedPolicyArns": [
-          {"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"}
+          {
+            "Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+          }
         ],
-        "Tags": [{"Key": "Project", "Value": "licit"}]
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
       }
     },
     "ServerProfile": {
       "Type": "AWS::IAM::InstanceProfile",
-      "Properties": {"Roles": [{"Ref": "ServerRole"}]}
+      "Properties": {
+        "Roles": [
+          {
+            "Ref": "ServerRole"
+          }
+        ]
+      }
     },
     "ServerSecurityGroup": {
       "Type": "AWS::EC2::SecurityGroup",
       "Properties": {
-        "GroupDescription": "Licit console on 8080 only. No SSH.",
-        "SecurityGroupIngress": [
-          {"IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080, "CidrIp": "0.0.0.0/0",
-           "Description": "Licit console (checks the edge secret on every request)"}
-        ],
+        "GroupDescription": "Licit server. Inbound only TCP 8080 from the private link. No SSH.",
+        "VpcId": {
+          "Ref": "Network"
+        },
         "SecurityGroupEgress": [
-          {"IpProtocol": "-1", "CidrIp": "0.0.0.0/0", "Description": "All outbound"}
+          {
+            "IpProtocol": "-1",
+            "CidrIp": "0.0.0.0/0",
+            "Description": "Downloads and updates"
+          }
         ],
-        "Tags": [{"Key": "Project", "Value": "licit"}]
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "LinkSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Licit private link. No inbound. Outbound only TCP 8080 to the server.",
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 8080,
+            "ToPort": 8080,
+            "DestinationSecurityGroupId": {
+              "Fn::GetAtt": [
+                "ServerSecurityGroup",
+                "GroupId"
+              ]
+            },
+            "Description": "To the Licit console"
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "ServerIngressFromLink": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Properties": {
+        "GroupId": {
+          "Fn::GetAtt": [
+            "ServerSecurityGroup",
+            "GroupId"
+          ]
+        },
+        "IpProtocol": "tcp",
+        "FromPort": 8080,
+        "ToPort": 8080,
+        "SourceSecurityGroupId": {
+          "Fn::GetAtt": [
+            "LinkSecurityGroup",
+            "GroupId"
+          ]
+        },
+        "Description": "Licit console, from the private link only"
       }
     },
     "ServerLaunchTemplate": {
@@ -97,121 +345,271 @@
           }
         },
         "TagSpecifications": [
-          {"ResourceType": "launch-template", "Tags": [{"Key": "Project", "Value": "licit"}]}
+          {
+            "ResourceType": "launch-template",
+            "Tags": [
+              {
+                "Key": "Project",
+                "Value": "licit"
+              }
+            ]
+          }
         ]
       }
     },
     "Server": {
       "Type": "AWS::EC2::Instance",
+      "DependsOn": [
+        "InternetRoute",
+        "SubnetARoutes"
+      ],
       "Properties": {
-        "ImageId": {"Ref": "LatestAmi"},
-        "InstanceType": {"Ref": "InstanceType"},
-        "IamInstanceProfile": {"Ref": "ServerProfile"},
-        "SecurityGroupIds": [{"Fn::GetAtt": ["ServerSecurityGroup", "GroupId"]}],
+        "ImageId": {
+          "Ref": "LatestAmi"
+        },
+        "InstanceType": {
+          "Ref": "InstanceType"
+        },
+        "IamInstanceProfile": {
+          "Ref": "ServerProfile"
+        },
+        "SubnetId": {
+          "Ref": "SubnetA"
+        },
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "ServerSecurityGroup",
+              "GroupId"
+            ]
+          }
+        ],
         "LaunchTemplate": {
-          "LaunchTemplateId": {"Ref": "ServerLaunchTemplate"},
-          "Version": {"Fn::GetAtt": ["ServerLaunchTemplate", "LatestVersionNumber"]}
+          "LaunchTemplateId": {
+            "Ref": "ServerLaunchTemplate"
+          },
+          "Version": {
+            "Fn::GetAtt": [
+              "ServerLaunchTemplate",
+              "LatestVersionNumber"
+            ]
+          }
         },
         "BlockDeviceMappings": [
           {
             "DeviceName": "/dev/xvda",
-            "Ebs": {"VolumeType": "gp3", "VolumeSize": 20, "Encrypted": true, "DeleteOnTermination": true}
+            "Ebs": {
+              "VolumeType": "gp3",
+              "VolumeSize": 20,
+              "Encrypted": true,
+              "DeleteOnTermination": true
+            }
           }
         ],
         "UserData": {
           "Fn::Base64": {
             "Fn::Sub": [
               "#!/bin/bash\nset -euo pipefail\nexec >>/var/log/licit-userdata.log 2>&1\nsay() { echo \"$(date -u +%Y-%m-%dT%H:%M:%SZ) licit-userdata: $*\"; }\nsay start\numask 077\nmkdir -p /etc/licit\ncat >/etc/licit/bootstrap.env <<'EOF'\nLICIT_PUBLIC_ORIGIN='https://${Api}.execute-api.${AWS::Region}.amazonaws.com'\nLICIT_EDGE_SECRET='${EdgeSecret}'\nLICIT_OWNER_TOKEN_SHA256='${OwnerTokenHash}'\nLICIT_RELEASE_URL='${ReleaseUrl}'\nLICIT_RELEASE_SHA256='${ReleaseSha256}'\nEOF\nchmod 0600 /etc/licit/bootstrap.env\nWORK=$(mktemp -d)\nok=0\nfor try in 1 2 3; do\n  if curl -fsSL --retry 8 --retry-delay 5 -o \"$WORK/licit.tar.gz\" '${ReleaseUrl}'; then ok=1; break; fi\n  say \"download try $try failed\"\n  sleep 15\ndone\nif [ \"$ok\" != 1 ]; then say 'could not download the release; stopping'; exit 1; fi\nGOT=$(sha256sum \"$WORK/licit.tar.gz\" | cut -d' ' -f1)\nif [ \"$GOT\" != '${ReleaseSha256}' ]; then say \"release SHA-256 is $GOT, expected ${ReleaseSha256}; stopping\"; exit 1; fi\nsay 'release SHA-256 matches'\nrm -rf /opt/licit/app.new\nmkdir -p /opt/licit/app.new\ntar -xzf \"$WORK/licit.tar.gz\" -C /opt/licit/app.new --no-same-owner\nrm -rf \"$WORK\"\nsay 'running bootstrap.sh (log: /var/log/licit-bootstrap.log)'\nexec bash /opt/licit/app.new/licit/aws/bootstrap.sh\n",
-              {"EdgeSecret": {"Fn::Select": [2, {"Fn::Split": ["/", {"Ref": "AWS::StackId"}]}]}}
+              {
+                "EdgeSecret": {
+                  "Fn::Select": [
+                    2,
+                    {
+                      "Fn::Split": [
+                        "/",
+                        {
+                          "Ref": "AWS::StackId"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
             ]
           }
         },
-        "Tags": [{"Key": "Project", "Value": "licit"}, {"Key": "Name", "Value": "licit"}]
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          },
+          {
+            "Key": "Name",
+            "Value": "licit"
+          }
+        ]
       }
     },
-    "ServerAddress": {
-      "Type": "AWS::EC2::EIP",
+    "Namespace": {
+      "Type": "AWS::ServiceDiscovery::HttpNamespace",
       "Properties": {
-        "Domain": "vpc",
-        "InstanceId": {"Ref": "Server"},
-        "Tags": [{"Key": "Project", "Value": "licit"}]
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-licit"
+        },
+        "Description": "Lets the HTTPS address find the Licit server inside this network.",
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "ConsoleService": {
+      "Type": "AWS::ServiceDiscovery::Service",
+      "Properties": {
+        "Name": "console",
+        "Description": "The Licit console on the server.",
+        "NamespaceId": {
+          "Fn::GetAtt": [
+            "Namespace",
+            "Id"
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Project",
+            "Value": "licit"
+          }
+        ]
+      }
+    },
+    "ConsoleInstance": {
+      "Type": "AWS::ServiceDiscovery::Instance",
+      "Properties": {
+        "ServiceId": {
+          "Ref": "ConsoleService"
+        },
+        "InstanceId": {
+          "Ref": "Server"
+        },
+        "InstanceAttributes": {
+          "AWS_INSTANCE_IPV4": {
+            "Fn::GetAtt": [
+              "Server",
+              "PrivateIp"
+            ]
+          },
+          "AWS_INSTANCE_PORT": "8080"
+        }
+      }
+    },
+    "Link": {
+      "Type": "AWS::ApiGatewayV2::VpcLink",
+      "Properties": {
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-link"
+        },
+        "SubnetIds": [
+          {
+            "Ref": "SubnetA"
+          },
+          {
+            "Ref": "SubnetB"
+          }
+        ],
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "LinkSecurityGroup",
+              "GroupId"
+            ]
+          }
+        ],
+        "Tags": {
+          "Project": "licit"
+        }
       }
     },
     "Api": {
       "Type": "AWS::ApiGatewayV2::Api",
       "Properties": {
-        "Name": {"Fn::Sub": "${AWS::StackName}-console"},
+        "Name": {
+          "Fn::Sub": "${AWS::StackName}-console"
+        },
         "ProtocolType": "HTTP",
         "Description": "HTTPS address for the Licit console.",
-        "Tags": {"Project": "licit"}
-      }
-    },
-    "RootIntegration": {
-      "Type": "AWS::ApiGatewayV2::Integration",
-      "Properties": {
-        "ApiId": {"Ref": "Api"},
-        "IntegrationType": "HTTP_PROXY",
-        "IntegrationMethod": "ANY",
-        "IntegrationUri": {"Fn::Sub": "http://${ServerAddress}:8080/"},
-        "PayloadFormatVersion": "1.0",
-        "TimeoutInMillis": 29000,
-        "RequestParameters": {
-          "overwrite:header.x-licit-edge": {"Fn::Select": [2, {"Fn::Split": ["/", {"Ref": "AWS::StackId"}]}]}
+        "Tags": {
+          "Project": "licit"
         }
       }
     },
-    "ProxyIntegration": {
+    "ConsoleIntegration": {
       "Type": "AWS::ApiGatewayV2::Integration",
       "Properties": {
-        "ApiId": {"Ref": "Api"},
+        "ApiId": {
+          "Ref": "Api"
+        },
         "IntegrationType": "HTTP_PROXY",
+        "ConnectionType": "VPC_LINK",
+        "ConnectionId": {
+          "Ref": "Link"
+        },
+        "IntegrationUri": {
+          "Fn::GetAtt": [
+            "ConsoleService",
+            "Arn"
+          ]
+        },
         "IntegrationMethod": "ANY",
-        "IntegrationUri": {"Fn::Sub": "http://${ServerAddress}:8080/{proxy}"},
         "PayloadFormatVersion": "1.0",
         "TimeoutInMillis": 29000,
         "RequestParameters": {
-          "overwrite:header.x-licit-edge": {"Fn::Select": [2, {"Fn::Split": ["/", {"Ref": "AWS::StackId"}]}]}
+          "overwrite:header.x-licit-edge": {
+            "Fn::Select": [
+              2,
+              {
+                "Fn::Split": [
+                  "/",
+                  {
+                    "Ref": "AWS::StackId"
+                  }
+                ]
+              }
+            ]
+          },
+          "overwrite:header.x-forwarded-for": "$context.identity.sourceIp"
         }
       }
     },
-    "RootRoute": {
+    "DefaultRoute": {
       "Type": "AWS::ApiGatewayV2::Route",
       "Properties": {
-        "ApiId": {"Ref": "Api"},
-        "RouteKey": "ANY /",
-        "Target": {"Fn::Sub": "integrations/${RootIntegration}"}
-      }
-    },
-    "ProxyRoute": {
-      "Type": "AWS::ApiGatewayV2::Route",
-      "Properties": {
-        "ApiId": {"Ref": "Api"},
-        "RouteKey": "ANY /{proxy+}",
-        "Target": {"Fn::Sub": "integrations/${ProxyIntegration}"}
+        "ApiId": {
+          "Ref": "Api"
+        },
+        "RouteKey": "$default",
+        "Target": {
+          "Fn::Sub": "integrations/${ConsoleIntegration}"
+        }
       }
     },
     "DefaultStage": {
       "Type": "AWS::ApiGatewayV2::Stage",
       "Properties": {
-        "ApiId": {"Ref": "Api"},
+        "ApiId": {
+          "Ref": "Api"
+        },
         "StageName": "$default",
         "AutoDeploy": true,
-        "Tags": {"Project": "licit"}
+        "Tags": {
+          "Project": "licit"
+        }
       }
     }
   },
   "Outputs": {
     "ConsoleUrl": {
       "Description": "HTTPS address of the Licit console.",
-      "Value": {"Fn::Sub": "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"}
+      "Value": {
+        "Fn::Sub": "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"
+      }
     },
     "InstanceId": {
       "Description": "The Licit server.",
-      "Value": {"Ref": "Server"}
-    },
-    "PublicIp": {
-      "Description": "The server's fixed address (port 8080 only).",
-      "Value": {"Ref": "ServerAddress"}
+      "Value": {
+        "Ref": "Server"
+      }
     }
   }
 }

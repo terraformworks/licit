@@ -1,6 +1,6 @@
 """The Licit relay process for v0: `python -m licit.serve relay` calls `main(cfg)`.
 
-- Its own safe (`cfg.relay_data`, key file `cfg.relay_key_file`) holds vendor tokens.
+- Its own safe (`<relay_data>/safe/`, key file `cfg.relay_key_file`) holds vendor tokens.
 - Its own ledger (`<relay_data>/relay-ledger.sqlite`) for replay claims and receipts.
 - An `EngineServer` with audience `relay` on `127.0.0.1:cfg.relay_port`, trusting only
   the front public key in `<front_data>/front.pub`.
@@ -33,6 +33,7 @@ from licit.relay.vendors import Vendor, host_belongs_to_domain, is_valid_domain
 from licit.safe_file import FileSafe, FileSafeWriter
 from licit.v0config import V0Config
 
+SAFE_DIR_NAME = "safe"
 LOCAL_VENDORS_NAME = "vendors.local.json"
 LEDGER_NAME = "relay-ledger.sqlite"
 FRONT_PUB_NAME = "front.pub"
@@ -176,8 +177,12 @@ def build(cfg: V0Config) -> RelayParts:
     dev = cfg.mode == "dev"
 
     Path(cfg.relay_data).mkdir(parents=True, exist_ok=True, mode=0o700)
-    safe = FileSafe(cfg.relay_data, cfg.relay_key_file)
-    writer = FileSafeWriter(cfg.relay_data, cfg.relay_key_file)
+    # The safe lives in `<relay_data>/safe/`, where `licit.serve init` made it and planted
+    # its canary, apart from the ledger and the records next to it.
+    safe_root = Path(cfg.relay_data) / SAFE_DIR_NAME
+    safe_root.mkdir(exist_ok=True, mode=0o700)
+    safe = FileSafe(safe_root, cfg.relay_key_file)
+    writer = FileSafeWriter(safe_root, cfg.relay_key_file)
     local = load_local_vendors(Path(cfg.relay_data) / LOCAL_VENDORS_NAME, allow_loopback_http=dev)
 
     public_url, redirect_uri = oauth_urls(cfg)
@@ -192,6 +197,7 @@ def build(cfg: V0Config) -> RelayParts:
         safe=safe,
         oauth=oauth,
         safe_writer=writer,
+        records_path=Path(cfg.relay_data) / "relay-connections.json",
         extra_listed_vendors=local,
         allow_loopback_http=dev,
     )

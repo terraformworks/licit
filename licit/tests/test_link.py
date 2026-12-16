@@ -8,7 +8,11 @@ import io
 import json
 import os
 import socket
+import sqlite3
+import ssl
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -169,15 +173,79 @@ class LedgerTest(unittest.TestCase):
     def test_claim_prunes_only_after_exp_plus_60(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.sqlite"
-            with Ledger(path) as ledger:
+            mono = _Clock(100.0)
+            with Ledger(path, mono_clock=mono) as ledger:
                 ref = _ref()
                 exp = BASE_NOW + 30
                 self.assertTrue(ledger.claim(ref, exp, BASE_NOW))
                 self.assertFalse(ledger.claim(ref, exp, BASE_NOW + 10))
-                # Kept at exp + 60.
+                # Kept at exp + 60 even when monotonic time matches.
+                mono.now = 190.0
                 self.assertFalse(ledger.claim(ref, exp, exp + 60))
-                # Pruned after exp + 60.
+                # Wall clock alone past exp + 60 does not prune while monotonic clock has not elapsed.
+                self.assertFalse(ledger.claim(ref, exp + 200, exp + 61))
+                # Monotonic clock alone past 90s does not prune while wall clock is still within keep_until.
+                mono.now = 191.0
+                self.assertFalse(ledger.claim(ref, exp + 200, exp + 60))
+                # Pruned once BOTH wall clock and monotonic clock are past exp + 60.
                 self.assertTrue(ledger.claim(ref, exp + 200, exp + 61))
+
+    def test_claim_refuses_expired_exp_and_survives_clock_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.sqlite"
+            mono = _Clock(50.0)
+            with Ledger(path, mono_clock=mono) as ledger:
+                self.assertFalse(ledger.claim(_ref(), exp=100, now=100))
+                self.assertFalse(ledger.claim(_ref(), exp=100, now=200))
+
+                ref_a = _ref()
+                self.assertTrue(ledger.claim(ref_a, exp=1030, now=1000))
+                # Wall clock steps forward past exp + 60, another frame is claimed.
+                mono.now = 55.0
+                self.assertTrue(ledger.claim(_ref(), exp=1130, now=1100))
+                # Wall clock steps back to 1015 while ref_a (exp=1030) is still valid.
+                mono.now = 56.0
+                self.assertFalse(ledger.claim(ref_a, exp=1030, now=1015))
+
+            # Restart: claim loaded from earlier process counts monotonic age from this process's start.
+            mono2 = _Clock(0.0)
+            with Ledger(path, mono_clock=mono2) as restarted:
+                mono2.now = 10.0
+                self.assertTrue(restarted.claim(_ref(), exp=1230, now=1200))
+                mono2.now = 11.0
+                self.assertFalse(restarted.claim(ref_a, exp=1030, now=1015))
+                # After monotonic age exceeds keep_for (90s) AND wall clock is past keep_until, it prunes.
+                mono2.now = 91.0
+                self.assertTrue(restarted.claim(ref_a, exp=1230, now=1200))
+
+    def test_multiprocess_claim_runs_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mp.sqlite"
+            Ledger(path).close()
+            ref = _ref()
+            gw_root = Path(__file__).resolve().parents[2]
+            code = (
+                "import sys; from licit.ledger import Ledger; "
+                "l = Ledger(sys.argv[1]); "
+                "print('1' if l.claim(sys.argv[2], int(sys.argv[3]), int(sys.argv[4])) else '0'); "
+                "l.close()"
+            )
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", code, str(path), ref, str(BASE_NOW + 30), str(BASE_NOW)],
+                    cwd=str(gw_root),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                for _ in range(4)
+            ]
+            outputs = []
+            for p in procs:
+                out, err = p.communicate(timeout=15)
+                self.assertEqual(p.returncode, 0, err.decode("utf-8", "replace"))
+                outputs.append(out.decode("ascii").strip())
+            self.assertEqual(outputs.count("1"), 1)
+            self.assertEqual(outputs.count("0"), 3)
 
     def test_receipts_counts_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,41 +284,94 @@ class LedgerTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Ledger(path, max_refusals_per_minute=bad)
 
-            # Cap rows at 5 and refusals/min at 3.
+            # Cap rows at 5 per kind and refusals/min per bucket at 3.
             with Ledger(path, max_receipts=5, max_refusals_per_minute=3) as ledger:
-                # 10 refusals in the same minute: only 3 rows written, all 10 counted.
+                # 6 unsigned refusals in same minute: only 3 rows written, all 6 counted.
                 for i in range(6):
                     ledger.refuse("unsigned", kid=None, now=BASE_NOW)
+                self.assertEqual(len(ledger.recent(50)), 3)
+                # Separate bucket ("expired", kid=None) still gets its own rows (trimmed to 5 refusal rows).
                 for i in range(4):
                     ledger.refuse("expired", kid=None, now=BASE_NOW)
-                self.assertEqual(len(ledger.recent(50)), 3)
+                self.assertEqual(len(ledger.recent(50)), 5)
                 self.assertEqual(ledger.counts(), {"unsigned": 6, "expired": 4})
 
                 # Next minute opens a fresh refusal-row window.
                 ledger.refuse("bad_signature", kid=None, now=BASE_NOW + 60)
-                self.assertEqual(len(ledger.recent(50)), 4)
+                self.assertEqual(len(ledger.recent(50)), 5)
                 self.assertEqual(
                     ledger.counts(), {"unsigned": 6, "expired": 4, "bad_signature": 1}
                 )
 
-                # Adding 6 op records exceeds max_receipts=5; oldest rows are pruned,
-                # while refusal counts stay exact.
+                # Adding 6 op records trims op rows separately from refusal rows (up to 5 each).
                 refs = [_ref() for _ in range(6)]
                 for idx, ref in enumerate(refs):
                     ledger.record(ref, "alice", "github_repo_read", "ok", now=BASE_NOW + 61 + idx)
                 rows = ledger.recent(50)
-                self.assertEqual(len(rows), 5)
-                self.assertEqual([r["ref"] for r in rows], list(reversed(refs[1:])))
+                op_rows = [r for r in rows if r["kind"] == "op"]
+                refusal_rows = [r for r in rows if r["kind"] == "refusal"]
+                self.assertEqual(len(op_rows), 5)
+                self.assertEqual(len(refusal_rows), 5)
+                self.assertEqual([r["ref"] for r in op_rows], list(reversed(refs[1:])))
                 self.assertEqual(
                     ledger.counts(), {"unsigned": 6, "expired": 4, "bad_signature": 1}
                 )
 
             # Reopening preserves both the bounded rows and the full refusal counts.
             with Ledger(path, max_receipts=5, max_refusals_per_minute=3) as reopened:
-                self.assertEqual(len(reopened.recent(50)), 5)
+                rows = reopened.recent(50)
+                self.assertEqual(len([r for r in rows if r["kind"] == "op"]), 5)
+                self.assertEqual(len([r for r in rows if r["kind"] == "refusal"]), 5)
                 self.assertEqual(
                     reopened.counts(), {"unsigned": 6, "expired": 4, "bad_signature": 1}
                 )
+
+    def test_malformed_flood_bucketing_monotonic_window_separate_trim_and_pending_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f06.sqlite"
+            with Ledger(
+                path,
+                max_receipts=4,
+                max_refusals_per_minute=3,
+                pending_flush_s=0.1,
+            ) as ledger:
+                # Record an op receipt first; a refusal flood must never evict it.
+                op_ref = _ref()
+                ledger.record(op_ref, "alice", "github_repo_read", "ok", now=BASE_NOW)
+
+                # Flood unsigned malformed noise past the bucket cap.
+                for _ in range(8):
+                    ledger.refuse("malformed", kid=None, now=BASE_NOW)
+
+                # Keyed bad_signature refusal is in its own bucket and is NOT hidden.
+                kid = "a" * KEY_ID_HEX
+                ledger.refuse("bad_signature", kid=kid, now=BASE_NOW + 1)
+                recent_rows = ledger.recent(20)
+                reasons = [(r.get("reason"), r.get("kid")) for r in recent_rows if r["kind"] == "refusal"]
+                self.assertIn(("bad_signature", kid), reasons)
+                self.assertIn(op_ref, [r.get("ref") for r in recent_rows if r["kind"] == "op"])
+
+                # Advance into minute +1, then pass an older minute: window must NOT move backwards.
+                for _ in range(4):
+                    ledger.refuse("malformed", kid=None, now=BASE_NOW + 60)
+                rows_before_back = len([r for r in ledger.recent(20) if r["kind"] == "refusal"])
+                # Even if an older timestamp arrives, the bucket cap in current window stays saturated.
+                ledger.refuse("malformed", kid=None, now=BASE_NOW)
+                ledger.refuse("malformed", kid=None, now=BASE_NOW + 61)
+                # Flood more into pending without calling counts() or close(); verify disk flush within ~1s.
+                for _ in range(5):
+                    ledger.refuse("unsigned", kid=None, now=BASE_NOW + 61)
+                # Wait briefly past pending_flush_s (0.1s) and inspect SQLite directly (simulating crash).
+                time.sleep(0.3)
+                ro = sqlite3.connect(str(path))
+                try:
+                    persisted = dict(ro.execute("SELECT reason, total FROM refusal_counts").fetchall())
+                finally:
+                    ro.close()
+                self.assertEqual(persisted.get("malformed"), 14)
+                self.assertEqual(persisted.get("unsigned"), 5)
+                self.assertEqual(persisted.get("bad_signature"), 1)
+                self.assertLessEqual(rows_before_back, 4)
 
     def test_closed_or_corrupt_ledger_raises_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1131,6 +1252,12 @@ class SignedLinkTest(unittest.TestCase):
 
         link = SignedHttpLink("https://broker.example", self.key, audience="broker")
         self.assertNotIn(self.key.seed().hex(), repr(link))
+        assert link._ssl_context is not None
+        self.assertEqual(link._ssl_context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(link._ssl_context.check_hostname)
+
+        ipv6_link = SignedHttpLink("https://[::1]:8443", self.key, audience="broker")
+        self.assertIn("https://[::1]:8443/frame", repr(ipv6_link))
 
     def test_12_no_argument_value_in_server_stdout_or_stderr(self) -> None:
         marker = "arg-marker-" + os.urandom(8).hex()
@@ -1247,6 +1374,126 @@ class SignedLinkTest(unittest.TestCase):
                 link.describe()
             self.assertEqual(len(broken_engine.calls), 0)
             self.assertEqual(len(control_calls), 0)
+
+    def test_no_port_shadowing_on_0_0_0_0_and_engine_slow_client_deadline(self) -> None:
+        # 1. allow_reuse_address is False: EngineServer on 0.0.0.0 refuses to shadow an
+        #    already-listening 127.0.0.1 socket, and its own listening socket has SO_REUSEADDR=0.
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen(5)
+            held_port = holder.getsockname()[1]
+            with self.assertRaises(OSError):
+                with EngineServer(
+                    self.engine,
+                    audience="broker",
+                    trusted_keys=self.trusted,
+                    ledger=self.ledger,
+                    describe=lambda: {},
+                    bind=("0.0.0.0", held_port),
+                    allow_non_loopback=True,
+                ):
+                    pass
+        finally:
+            holder.close()
+
+        with EngineServer(
+            self.engine,
+            audience="broker",
+            trusted_keys=self.trusted,
+            ledger=self.ledger,
+            describe=lambda: {},
+            bind=("127.0.0.1", 0),
+            request_timeout_s=0.25,
+        ) as srv:
+            assert srv._httpd is not None
+            self.assertFalse(srv._httpd.allow_reuse_address)
+            self.assertEqual(
+                srv._httpd.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 0
+            )
+            _, port = srv.address
+            hijack = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            hijack.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                with self.assertRaises(OSError):
+                    hijack.bind(("127.0.0.1", port))
+            finally:
+                hijack.close()
+
+            # Slow client trickling body bytes 1 byte every 0.05s hits the 0.25s total deadline.
+            s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            try:
+                t0 = time.monotonic()
+                s.sendall(
+                    b"POST /frame HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 200\r\nConnection: close\r\n\r\n"
+                )
+                closed = False
+                for _ in range(25):
+                    time.sleep(0.05)
+                    try:
+                        s.sendall(b"a")
+                    except OSError:
+                        closed = True
+                        break
+                    s.settimeout(0.01)
+                    try:
+                        chunk = s.recv(256)
+                        if chunk == b"" or b"403" in chunk:
+                            closed = True
+                            break
+                    except TimeoutError:
+                        pass
+                    except OSError:
+                        closed = True
+                        break
+                elapsed = time.monotonic() - t0
+                self.assertTrue(closed)
+                self.assertLess(elapsed, 1.5)
+            finally:
+                s.close()
+
+    def test_long_principal_does_not_execute_without_receipt_or_crash_handler(self) -> None:
+        long_p = "p" * 140
+        frame = _frame(principal=long_p, grant=_grant(principal=long_p))
+        reply = self.link.call(frame)
+        self.assertEqual(len(self.engine.calls), 0)
+        self.assertEqual(reply, BrokerReply.unavailable(reason="broker_fault"))
+        self.assertEqual(self.ledger.counts().get("malformed", 0), 1)
+
+        # Even if a custom ledger raises ValueError from record(), handler does not crash.
+        class _ValueErrLedger:
+            def claim(self, ref: str, exp: int, now: int) -> bool:
+                return True
+
+            def refuse(self, reason: str, *, kid: str | None, now: int) -> None:
+                return
+
+            def record(
+                self, ref: str, principal: str, operation: str, outcome: str, *, now: int
+            ) -> None:
+                raise ValueError("field rejected")
+
+            def counts(self) -> dict[str, int]:
+                return {}
+
+        with EngineServer(
+            _FakeEngine(),
+            audience="broker",
+            trusted_keys=self.trusted,
+            ledger=_ValueErrLedger(),  # type: ignore[arg-type]
+            describe=lambda: {},
+            bind=("127.0.0.1", 0),
+            clock=self.clock,
+        ) as srv:
+            host, port = srv.address
+            link = SignedHttpLink(
+                f"http://{host}:{port}",
+                self.key,
+                audience="broker",
+                allow_plain_http=True,
+                clock=self.clock,
+            )
+            self.assertEqual(link.call(_frame()), BrokerReply.unavailable(reason="broker_fault"))
 
 
 if __name__ == "__main__":

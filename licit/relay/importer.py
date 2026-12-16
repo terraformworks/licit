@@ -1,11 +1,14 @@
 """Import remote MCP server URLs from Claude Code, Codex and Cursor configs.
 
-Inferred · Builder E, 16 Dec 2026.
+Inferred · Builder E, 16 Dec 2026 (updated for fix round 1: M10).
 - Reads only explicit paths passed by the caller (never touches `~` on its own).
 - Supports Claude Code (`.mcp.json`, `.claude.json`), Cursor (`.cursor/mcp.json`)
   and Codex (`config.toml` via stdlib `tomllib`, or JSON).
-- Returns ONLY sanitized server names and `https://` URLs with userinfo, query
-  strings and fragments stripped.
+- Restricts server names to printable ASCII identifier characters (`[A-Za-z0-9._-]`)
+  with no whitespace, control characters or Unicode line/paragraph separators.
+- Returns ONLY `https://` URLs with userinfo, query strings and fragments stripped,
+  keeping only short well-known paths (`/`, `/mcp`, `/sse`) and dropping any other
+  path so path-embedded secrets are never copied.
 - Never reads, copies or retains headers, environment variables, tokens, command
   paths or command arguments. Local command-based servers are reported by name
   only with status `"stays local"`.
@@ -14,8 +17,8 @@ Inferred · Builder E, 16 Dec 2026.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
-import unicodedata
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -26,30 +29,30 @@ from .mcp_client import strict_json_loads
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_SERVER_NAME_CHARS = 64
 STAYS_LOCAL = "stays local"
+_SAFE_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_WELL_KNOWN_PATHS: frozenset[str] = frozenset({"/", "/mcp", "/sse"})
 
 
 def _clean_name(raw_name: Any) -> str | None:
+    """Accept only bounded printable ASCII identifier names without separators (M10)."""
     if not isinstance(raw_name, str):
         return None
-    chars = [
-        ch
-        for ch in raw_name.strip()
-        if not unicodedata.category(ch).startswith("C")
-    ]
-    cleaned = "".join(chars).strip()
-    if not cleaned:
+    trimmed = raw_name.strip()
+    if not trimmed or len(trimmed) > MAX_SERVER_NAME_CHARS:
         return None
-    return cleaned[:MAX_SERVER_NAME_CHARS]
+    if _SAFE_SERVER_NAME_RE.fullmatch(trimmed) is None:
+        return None
+    return trimmed
 
 
 def _sanitize_remote_https_url(raw_url: Any) -> str | None:
-    """Strip userinfo, query string and fragment; accept only `https://` hosts."""
+    """Strip userinfo, query, fragment and non-well-known paths; require `https://`."""
     if not isinstance(raw_url, str):
         return None
     trimmed = raw_url.strip()
     if not trimmed or len(trimmed) > 2048:
         return None
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in trimmed):
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in trimmed):
         return None
     try:
         parsed = urllib.parse.urlsplit(trimmed)
@@ -71,9 +74,11 @@ def _sanitize_remote_https_url(raw_url: Any) -> str | None:
     netloc = f"[{host_low}]" if ":" in host_low else host_low
     if port is not None and port != 443:
         netloc = f"{netloc}:{port}"
-    path = parsed.path or "/"
-    # Drop username, password, query and fragment unconditionally.
-    return urllib.parse.urlunsplit(("https", netloc, path, "", ""))
+
+    raw_path = (parsed.path or "/").rstrip("/") or "/"
+    # M10: Keep only fixed well-known endpoints; drop arbitrary paths that may hold secrets.
+    safe_path = raw_path if raw_path in _WELL_KNOWN_PATHS else "/"
+    return urllib.parse.urlunsplit(("https", netloc, safe_path, "", ""))
 
 
 def _parse_config_file(path: Path) -> Mapping[str, Any] | None:
@@ -97,20 +102,20 @@ def _parse_config_file(path: Path) -> Mapping[str, Any] | None:
         try:
             doc = tomllib.loads(text)
             return doc if isinstance(doc, Mapping) else None
-        except tomllib.TOMLDecodeError:
+        except (tomllib.TOMLDecodeError, RecursionError, ValueError, MemoryError):
             return None
 
     try:
         parsed = strict_json_loads(text)
         if isinstance(parsed, Mapping):
             return parsed
-    except ValueError:
+    except (ValueError, RecursionError, MemoryError):
         pass
 
     try:
         doc = tomllib.loads(text)
         return doc if isinstance(doc, Mapping) else None
-    except tomllib.TOMLDecodeError:
+    except (tomllib.TOMLDecodeError, RecursionError, ValueError, MemoryError):
         return None
 
 

@@ -1,13 +1,14 @@
 """Strict remote MCP client for Licit's relay.
 
-Inferred · Builder E, 16 Dec 2026.
+Inferred · Builder E, 16 Dec 2026 (updated for fix round 1: M2, N1).
 - Standard library only; no cryptography dependency.
 - Speaks MCP 2026-07-28 stateless HTTP (JSON and SSE replies) with a narrow
   legacy `initialize` fallback for 2025-06-18 / 2025-03-26 servers.
 - Enforces HTTPS (HTTP only on literal 127.0.0.1 when `allow_loopback_http=True`),
-  pins resolved IP addresses per connection after refusing private, loopback,
-  link-local, multicast, CGNAT and metadata ranges, refuses redirects, and bounds
-  response bytes and wall-clock time.
+  positive IP allowlisting (blocking private, loopback, link-local, site-local,
+  multicast, CGNAT, NAT64 and metadata ranges), single-resolution socket pinning,
+  redirect refusal, response byte caps, and a single wall-clock deadline across
+  connect, TLS handshake, response headers and body reads.
 - Fetches bearer credentials at send time from a callable and never stores, logs
   or formats them into errors or `repr`.
 """
@@ -16,15 +17,14 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import ipaddress
 import json
 import re
 import socket
 import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -39,7 +39,7 @@ DEFAULT_TIMEOUT_S = 15.0
 DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_PAGES = 20
 DEFAULT_MAX_TOOLS = 500
-_READ_CHUNK_BYTES = 16 * 1024
+_READ_CHUNK_BYTES = 4096
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -80,7 +80,6 @@ class AuthRequiredError(McpError):
     def __init__(self, *, status: int = 401, www_authenticate: str = "") -> None:
         super().__init__("authentication_required")
         self.status = status
-        # Retain only parsed public challenge hints, never arbitrary header text.
         self.challenge = parse_bearer_challenge(www_authenticate)
 
 
@@ -89,9 +88,9 @@ class AuthRequiredError(McpError):
 
 def canonical_json(obj: Any) -> bytes:
     """Deterministic ASCII JSON used for pinning and size checks."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "ascii"
-    )
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("ascii")
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -132,7 +131,6 @@ def parse_bearer_challenge(header_value: str | None) -> dict[str, str]:
     if not isinstance(header_value, str) or not header_value.strip():
         return {}
     trimmed = header_value.strip()
-    # Find the Bearer scheme case-insensitively.
     match = re.search(r"(?i)\bbearer\b\s*(.*)", trimmed)
     if match is None:
         return {}
@@ -150,7 +148,7 @@ def parse_bearer_challenge(header_value: str | None) -> dict[str, str]:
         )
         if raw_val is None:
             continue
-        val = re.sub(r'\\(.)', r"\1", raw_val)
+        val = re.sub(r"\\(.)", r"\1", raw_val)
         if "\r" in val or "\n" in val or "\x00" in val or len(val) > 2048:
             continue
         out[key] = val
@@ -234,11 +232,13 @@ def _is_allowed_ip(
     *,
     allow_loopback: bool,
 ) -> bool:
-    """Positive IP allowlist (F-08): global unicast only, unwrapping embedded IPv4."""
+    """Positive IP allowlist (F-08, N1): global unicast only, unwrapping embedded IPv4."""
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             return _is_allowed_ip(addr.ipv4_mapped, allow_loopback=False)
         if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+            return False
+        if addr.is_site_local:
             return False
         if addr.sixtofour is not None:
             if not _is_allowed_ip(addr.sixtofour, allow_loopback=False):
@@ -265,6 +265,7 @@ def _is_allowed_ip(
         and not addr.is_loopback
         and not addr.is_link_local
         and not addr.is_unspecified
+        and not getattr(addr, "is_site_local", False)
     )
 
 
@@ -301,7 +302,6 @@ def resolve_and_check_url(
     port = parsed.port or (443 if scheme == "https" else 80)
     allow_this_loopback = bool(allow_loopback_http and host == "127.0.0.1")
 
-    # Literal IP addresses never need DNS and must pass the exact same IP gate.
     raw_ips: Sequence[str]
     try:
         literal = ipaddress.ip_address(host.split("%", 1)[0])
@@ -346,16 +346,73 @@ def resolve_and_check_url(
     )
 
 
-# --------------------------------------------------- Pinned HTTP connections
+# ----------------------------------------- Pinned + wall-clock HTTP transport
+
+
+def _remaining_time(deadline: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("request_deadline_exceeded")
+    return rem
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    """Socket reader enforcing a single wall-clock `deadline` on every read (M2)."""
+
+    def __init__(self, sock: Any, backing_fp: Any, deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._backing_fp = backing_fp
+        self._raw = getattr(backing_fp, "raw", backing_fp)
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        if self.closed:
+            raise ValueError("I/O operation on closed stream")
+        while True:
+            rem = _remaining_time(self._deadline)
+            if hasattr(self._sock, "settimeout"):
+                self._sock.settimeout(rem)
+            try:
+                res = self._raw.readinto(b)
+                return None if res is None else int(res)
+            except InterruptedError:
+                continue
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._backing_fp.close()
+            finally:
+                super().close()
+
+
+def _make_deadline_response_class(deadline: float) -> type[http.client.HTTPResponse]:
+    class _DeadlineHTTPResponse(http.client.HTTPResponse):
+        def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(sock, *args, **kwargs)
+            orig_fp = self.fp
+            self.fp = io.BufferedReader(
+                _DeadlineRawIO(sock, orig_fp, deadline), _READ_CHUNK_BYTES
+            )
+
+    return _DeadlineHTTPResponse
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, *, pinned_ip: str, timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout)
+    def __init__(self, host: str, port: int, *, pinned_ip: str, deadline: float) -> None:
+        super().__init__(host, port, timeout=_remaining_time(deadline))
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
+        self.response_class = _make_deadline_response_class(deadline)
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), _remaining_time(self._deadline)
+        )
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -365,16 +422,22 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         port: int,
         *,
         pinned_ip: str,
-        timeout: float,
+        deadline: float,
         context: ssl.SSLContext,
     ) -> None:
-        super().__init__(host, port, timeout=timeout, context=context)
+        super().__init__(host, port, timeout=_remaining_time(deadline), context=context)
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
         self._tls_context = context
+        self.response_class = _make_deadline_response_class(deadline)
 
     def connect(self) -> None:
-        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        raw_sock = socket.create_connection(
+            (self._pinned_ip, self.port), _remaining_time(self._deadline)
+        )
         try:
+            if hasattr(raw_sock, "settimeout"):
+                raw_sock.settimeout(_remaining_time(self._deadline))
             self.sock = self._tls_context.wrap_socket(raw_sock, server_hostname=self.host)
         except Exception:
             raw_sock.close()
@@ -401,12 +464,13 @@ def send_checked_http(
     allow_query: bool = True,
     resolver: Resolver | None = None,
 ) -> RawHttpResponse:
-    """Dial the checked IP directly, refuse any 3xx redirect, and bound body size."""
+    """Dial the checked IP directly, refuse any 3xx redirect, and bound time and bytes."""
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
         raise ValueError("timeout must be a positive number")
     if type(max_response_bytes) is not int or max_response_bytes <= 0:
         raise ValueError("max_response_bytes must be a positive integer")
 
+    deadline = time.monotonic() + float(timeout)
     endpoint = resolve_and_check_url(
         url,
         allow_loopback_http=allow_loopback_http,
@@ -414,7 +478,6 @@ def send_checked_http(
         resolver=resolver,
     )
     pinned_ip = endpoint.addresses[0]
-    deadline = time.monotonic() + float(timeout)
 
     host_header = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
     default_port = 443 if endpoint.scheme == "https" else 80
@@ -432,28 +495,35 @@ def send_checked_http(
             raise McpError("invalid_authorization")
         req_headers["Authorization"] = authorization
 
-    conn: http.client.HTTPConnection
-    if endpoint.scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = _PinnedHTTPSConnection(
-            endpoint.host,
-            endpoint.port,
-            pinned_ip=pinned_ip,
-            timeout=float(timeout),
-            context=ctx,
-        )
-    else:
-        conn = _PinnedHTTPConnection(
-            endpoint.host,
-            endpoint.port,
-            pinned_ip=pinned_ip,
-            timeout=float(timeout),
-        )
-
+    conn: http.client.HTTPConnection | None = None
+    resp: http.client.HTTPResponse | None = None
     try:
+        if endpoint.scheme == "https":
+            ctx = ssl.create_default_context()
+            conn = _PinnedHTTPSConnection(
+                endpoint.host,
+                endpoint.port,
+                pinned_ip=pinned_ip,
+                deadline=deadline,
+                context=ctx,
+            )
+        else:
+            conn = _PinnedHTTPConnection(
+                endpoint.host,
+                endpoint.port,
+                pinned_ip=pinned_ip,
+                deadline=deadline,
+            )
+
+        conn.connect()
+        if conn.sock is not None and hasattr(conn.sock, "settimeout"):
+            conn.sock.settimeout(_remaining_time(deadline))
         conn.request(method.upper(), endpoint.path_and_query, body=body, headers=req_headers)
         del authorization
         del req_headers
+
+        if conn.sock is not None and hasattr(conn.sock, "settimeout"):
+            conn.sock.settimeout(_remaining_time(deadline))
         resp = conn.getresponse()
         status = int(resp.status)
         if 300 <= status < 400:
@@ -470,12 +540,12 @@ def send_checked_http(
         chunks: list[bytes] = []
         total = 0
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise McpError("response_timeout")
-            if conn.sock is not None:
-                conn.sock.settimeout(remaining)
-            piece = resp.read(_READ_CHUNK_BYTES)
+            _ = _remaining_time(deadline)
+            piece = (
+                resp.read1(_READ_CHUNK_BYTES)
+                if hasattr(resp, "read1")
+                else resp.read(_READ_CHUNK_BYTES)
+            )
             if not piece:
                 break
             total += len(piece)
@@ -486,13 +556,21 @@ def send_checked_http(
         return RawHttpResponse(status=status, headers=lower_headers, body=b"".join(chunks))
     except McpError:
         raise
-    except (http.client.HTTPException, ssl.SSLError, TimeoutError, OSError):
+    except TimeoutError:
+        raise McpError("response_timeout") from None
+    except (http.client.HTTPException, ssl.SSLError, OSError):
         raise McpError("transport_failed") from None
     finally:
-        try:
-            conn.close()
-        except OSError:
-            pass
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------- SSE parsing
@@ -525,7 +603,7 @@ def parse_sse_jsonrpc(raw: bytes, *, expected_id: int | str) -> dict[str, Any]:
         ):
             matched = obj
 
-    for line in text.splitlines():
+    for line in re.split(r"\r\n|\r|\n", text):
         if line == "":
             _flush_event()
             continue
@@ -774,7 +852,6 @@ class McpClient:
                     raise McpError("invalid_rpc_result")
                 return res
 
-        # Legacy mode after a verified handshake.
         assert self._legacy_version is not None
         legacy_params = dict(params) if params else {}
         parsed, _ = self._rpc_post(

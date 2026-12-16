@@ -15,6 +15,7 @@ The three safety properties these types exist to keep:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -43,12 +44,69 @@ def valid_slot(name: Any) -> bool:
     return isinstance(name, str) and SLOT_NAME_RE.fullmatch(name) is not None
 
 
+# A connection's name is the first word of its commands, so it must never be
+# one of the door's own words. Otherwise a connection could take over `help`
+# or `tools`, or make `tfw` mean something.
+RESERVED_CONNECTION_NAMES = frozenset(
+    {"licit", "tfw", "tools", "search", "whoami", "call", "help", "connect"}
+)
+
+
 def valid_connection_name(name: Any) -> bool:
-    return isinstance(name, str) and CONNECTION_NAME_RE.fullmatch(name) is not None
+    return (
+        isinstance(name, str)
+        and CONNECTION_NAME_RE.fullmatch(name) is not None
+        and name not in RESERVED_CONNECTION_NAMES
+    )
 
 
 def valid_person(name: Any) -> bool:
     return isinstance(name, str) and PERSON_RE.fullmatch(name) is not None
+
+
+# ------------------------------------------------- private connection names
+
+# Connection names are one set per Licit, because a name is also the first
+# word of its commands. If two people could ask for the same private name, the
+# second would be refused, and the refusal would tell them that someone has a
+# private tool of that name. So a private connection never uses the name the
+# person asked for. It uses that name plus a tag that belongs to its owner.
+PRIVATE_BASE_MAX = 23
+_PRIVATE_ID_RE = re.compile(r"^[a-z][a-z0-9]{0,%d}x[0-9a-f]{8}$" % (PRIVATE_BASE_MAX - 1))
+
+
+def owner_tag(owner: str) -> str:
+    """Eight hex characters that stand for one person in private connection names."""
+    if not valid_person(owner):
+        raise ValueError("bad owner")
+    return hashlib.sha256(b"licit-private-v1\n" + owner.encode("ascii")).hexdigest()[:8]
+
+
+def private_connection_id(name: str, owner: str) -> str:
+    """The connection name for `owner`'s private connection that they call `name`.
+
+    `linear` for one person becomes, say, `linearx3fa9c1d2`. Two people who both
+    ask for a private `linear` get two different names, so neither request can
+    be refused because of the other, and neither learns the other exists.
+    """
+    if not valid_connection_name(name) or len(name) > PRIVATE_BASE_MAX:
+        raise ValueError("bad private connection name")
+    return f"{name}x{owner_tag(owner)}"
+
+
+def is_private_id(name: Any) -> bool:
+    """True when `name` has the shape of a private connection name."""
+    return isinstance(name, str) and _PRIVATE_ID_RE.fullmatch(name) is not None
+
+
+def valid_shared_name(name: Any) -> bool:
+    """A shared connection's name must not look like anyone's private one."""
+    return valid_connection_name(name) and not is_private_id(name)
+
+
+def belongs_to(name: Any, owner: str) -> bool:
+    """True when `name` is a private connection name made for `owner`."""
+    return is_private_id(name) and name.endswith("x" + owner_tag(owner))
 
 
 # --------------------------------------------------------------------- Safe

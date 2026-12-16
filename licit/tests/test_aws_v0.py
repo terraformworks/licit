@@ -131,14 +131,108 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("aws::s3", text)
         self.assertNotIn("bucket", text)
 
-    def test_only_inbound_rule_is_tcp_8080(self):
+    def _inbound_rules(self) -> list[tuple[str, dict]]:
+        """Every inbound rule in the template: (group it opens, rule)."""
+        rules = []
+        for name, sg in _of_type(self.t, "AWS::EC2::SecurityGroup").items():
+            for rule in sg["Properties"].get("SecurityGroupIngress", []):
+                rules.append((name, rule))
+        for r in _of_type(self.t, "AWS::EC2::SecurityGroupIngress").values():
+            p = r["Properties"]
+            rules.append((p["GroupId"]["Fn::GetAtt"][0], p))
+        return rules
+
+    def test_no_inbound_rule_has_a_cidr_source(self):
+        rules = self._inbound_rules()
+        self.assertTrue(rules)
+        for _group, rule in rules:
+            for key in ("CidrIp", "CidrIpv6", "SourcePrefixListId"):
+                self.assertNotIn(key, rule)
+        text = json.dumps(self.t)
+        self.assertNotIn("::/0", text)
+
+    def test_server_only_inbound_rule_is_8080_from_the_link_group(self):
         sgs = _of_type(self.t, "AWS::EC2::SecurityGroup")
-        self.assertEqual(len(sgs), 1)
-        ingress = next(iter(sgs.values()))["Properties"]["SecurityGroupIngress"]
-        self.assertEqual(len(ingress), 1)
-        rule = ingress[0]
+        self.assertEqual(set(sgs), {"ServerSecurityGroup", "LinkSecurityGroup"})
+        for sg in sgs.values():
+            self.assertNotIn("SecurityGroupIngress", sg["Properties"])
+            self.assertEqual(sg["Properties"]["VpcId"], {"Ref": "Network"})
+        server_rules = [r for g, r in self._inbound_rules() if g == "ServerSecurityGroup"]
+        self.assertEqual(len(server_rules), 1)
+        rule = server_rules[0]
         self.assertEqual((rule["IpProtocol"], rule["FromPort"], rule["ToPort"]), ("tcp", 8080, 8080))
-        self.assertFalse(_of_type(self.t, "AWS::EC2::SecurityGroupIngress"))
+        self.assertEqual(rule["SourceSecurityGroupId"], {"Fn::GetAtt": ["LinkSecurityGroup", "GroupId"]})
+        self.assertFalse([r for g, r in self._inbound_rules() if g == "LinkSecurityGroup"])
+        # The link may send only TCP 8080, only to the server's group.
+        link_out = sgs["LinkSecurityGroup"]["Properties"]["SecurityGroupEgress"]
+        self.assertEqual(len(link_out), 1)
+        self.assertEqual((link_out[0]["IpProtocol"], link_out[0]["FromPort"], link_out[0]["ToPort"]),
+                         ("tcp", 8080, 8080))
+        self.assertEqual(link_out[0]["DestinationSecurityGroupId"],
+                         {"Fn::GetAtt": ["ServerSecurityGroup", "GroupId"]})
+        self.assertNotIn("CidrIp", link_out[0])
+        self.assertFalse(_of_type(self.t, "AWS::EC2::SecurityGroupEgress"))
+        # The server keeps outbound access for its downloads.
+        server_out = sgs["ServerSecurityGroup"]["Properties"]["SecurityGroupEgress"]
+        self.assertEqual(server_out, [{"IpProtocol": "-1", "CidrIp": "0.0.0.0/0",
+                                       "Description": "Downloads and updates"}])
+
+    def test_no_elastic_ip_and_no_public_http_address(self):
+        self.assertFalse(_of_type(self.t, "AWS::EC2::EIP"))
+        self.assertFalse(_of_type(self.t, "AWS::EC2::EIPAssociation"))
+        text = json.dumps(self.t)
+        self.assertFalse(re.search(r"\bPublicIp\b", text))  # no output or GetAtt of a public address
+        self.assertNotIn("ServerAddress", text)
+        # No http:// address anywhere: the only scheme in the template is https.
+        self.assertNotIn("http://", text)
+        self.assertFalse(re.search(r"\b\d{1,3}(\.\d{1,3}){3}:\d+", json.dumps(self.t)))
+
+    def test_own_network_two_zones(self):
+        vpcs = _of_type(self.t, "AWS::EC2::VPC")
+        self.assertEqual(list(vpcs), ["Network"])
+        self.assertEqual(vpcs["Network"]["Properties"]["CidrBlock"], "10.42.0.0/16")
+        subnets = _of_type(self.t, "AWS::EC2::Subnet")
+        self.assertEqual(set(subnets), {"SubnetA", "SubnetB"})
+        zones = []
+        for s in subnets.values():
+            p = s["Properties"]
+            self.assertTrue(p["MapPublicIpOnLaunch"])
+            self.assertEqual(p["VpcId"], {"Ref": "Network"})
+            az = p["AvailabilityZone"]["Fn::Select"]
+            self.assertEqual(az[1], {"Fn::GetAZs": ""})
+            zones.append(az[0])
+        self.assertEqual(sorted(zones), [0, 1])
+        self.assertNotEqual(subnets["SubnetA"]["Properties"]["CidrBlock"],
+                            subnets["SubnetB"]["Properties"]["CidrBlock"])
+        route = next(iter(_of_type(self.t, "AWS::EC2::Route").values()))
+        self.assertEqual(route["Properties"]["DestinationCidrBlock"], "0.0.0.0/0")
+        self.assertEqual(route["Properties"]["GatewayId"], {"Ref": "InternetGateway"})
+        self.assertEqual(route["DependsOn"], "GatewayAttachment")
+        assoc = _of_type(self.t, "AWS::EC2::SubnetRouteTableAssociation")
+        self.assertEqual(sorted(a["Properties"]["SubnetId"]["Ref"] for a in assoc.values()),
+                         ["SubnetA", "SubnetB"])
+        server = self.t["Resources"]["Server"]
+        self.assertEqual(server["Properties"]["SubnetId"], {"Ref": "SubnetA"})
+        self.assertIn("InternetRoute", server["DependsOn"])
+        self.assertEqual(set(self.t["Parameters"]) & {"VpcId", "SubnetId", "SubnetIds"}, set())
+
+    def test_private_link_to_the_server(self):
+        links = _of_type(self.t, "AWS::ApiGatewayV2::VpcLink")
+        self.assertEqual(list(links), ["Link"])
+        lp = links["Link"]["Properties"]
+        self.assertEqual(lp["SubnetIds"], [{"Ref": "SubnetA"}, {"Ref": "SubnetB"}])
+        self.assertEqual(lp["SecurityGroupIds"], [{"Fn::GetAtt": ["LinkSecurityGroup", "GroupId"]}])
+        self.assertEqual(list(_of_type(self.t, "AWS::ServiceDiscovery::HttpNamespace")), ["Namespace"])
+        self.assertFalse(_of_type(self.t, "AWS::ServiceDiscovery::PrivateDnsNamespace"))
+        svc = _of_type(self.t, "AWS::ServiceDiscovery::Service")
+        self.assertEqual(list(svc), ["ConsoleService"])
+        self.assertEqual(svc["ConsoleService"]["Properties"]["NamespaceId"], {"Fn::GetAtt": ["Namespace", "Id"]})
+        inst = _of_type(self.t, "AWS::ServiceDiscovery::Instance")
+        self.assertEqual(list(inst), ["ConsoleInstance"])
+        ip = inst["ConsoleInstance"]["Properties"]
+        self.assertEqual(ip["ServiceId"], {"Ref": "ConsoleService"})
+        self.assertEqual(ip["InstanceAttributes"], {"AWS_INSTANCE_IPV4": {"Fn::GetAtt": ["Server", "PrivateIp"]},
+                                                    "AWS_INSTANCE_PORT": "8080"})
 
     def test_role_has_only_ssm_managed_policy(self):
         roles = _of_type(self.t, "AWS::IAM::Role")
@@ -160,21 +254,30 @@ class TemplateTests(unittest.TestCase):
         ebs = inst["BlockDeviceMappings"][0]["Ebs"]
         self.assertEqual((ebs["VolumeType"], ebs["VolumeSize"], ebs["Encrypted"]), ("gp3", 20, True))
         self.assertNotIn("KeyName", inst)
-        self.assertNotIn("SubnetId", inst)
+        self.assertNotIn("NetworkInterfaces", inst)
+        self.assertEqual(inst["SecurityGroupIds"], [{"Fn::GetAtt": ["ServerSecurityGroup", "GroupId"]}])
 
-    def test_integrations_add_edge_header_from_stack_id(self):
+    def test_integration_is_vpc_link_with_edge_header_from_stack_id(self):
         integ = _of_type(self.t, "AWS::ApiGatewayV2::Integration")
-        self.assertEqual(len(integ), 2)
-        uris = []
-        for v in integ.values():
-            p = v["Properties"]
-            self.assertEqual(p["IntegrationType"], "HTTP_PROXY")
-            self.assertEqual(p["TimeoutInMillis"], 29000)
-            self.assertEqual(p["RequestParameters"], {"overwrite:header.x-licit-edge": EDGE_EXPR})
-            uris.append(p["IntegrationUri"]["Fn::Sub"])
-        self.assertEqual(sorted(uris), ["http://${ServerAddress}:8080/", "http://${ServerAddress}:8080/{proxy}"])
-        keys = sorted(r["Properties"]["RouteKey"] for r in _of_type(self.t, "AWS::ApiGatewayV2::Route").values())
-        self.assertEqual(keys, ["ANY /", "ANY /{proxy+}"])
+        self.assertEqual(len(integ), 1)
+        name, v = next(iter(integ.items()))
+        p = v["Properties"]
+        self.assertEqual(p["IntegrationType"], "HTTP_PROXY")
+        self.assertEqual(p["ConnectionType"], "VPC_LINK")
+        self.assertEqual(p["ConnectionId"], {"Ref": "Link"})
+        self.assertEqual(p["IntegrationUri"], {"Fn::GetAtt": ["ConsoleService", "Arn"]})
+        self.assertEqual(p["IntegrationMethod"], "ANY")
+        self.assertEqual(p["PayloadFormatVersion"], "1.0")
+        self.assertEqual(p["TimeoutInMillis"], 29000)
+        # The edge secret, and the caller's real address so the console's sign-in limits
+        # cannot be dodged with a made-up X-Forwarded-For header.
+        self.assertEqual(p["RequestParameters"], {
+            "overwrite:header.x-licit-edge": EDGE_EXPR,
+            "overwrite:header.x-forwarded-for": "$context.identity.sourceIp",
+        })
+        routes = list(_of_type(self.t, "AWS::ApiGatewayV2::Route").values())
+        self.assertEqual([r["Properties"]["RouteKey"] for r in routes], ["$default"])
+        self.assertEqual(routes[0]["Properties"]["Target"], {"Fn::Sub": "integrations/${%s}" % name})
         stage = next(iter(_of_type(self.t, "AWS::ApiGatewayV2::Stage").values()))["Properties"]
         self.assertEqual((stage["StageName"], stage["AutoDeploy"]), ("$default", True))
         _script, variables = _user_data(self.t)
@@ -184,11 +287,14 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(arn.split("/")[EDGE_EXPR["Fn::Select"][0]], "0f1e2d3c-aaaa-bbbb-cccc-1234567890ab")
 
     def test_outputs_and_tags(self):
-        self.assertEqual(set(self.t["Outputs"]), {"ConsoleUrl", "InstanceId", "PublicIp"})
+        self.assertEqual(set(self.t["Outputs"]), {"ConsoleUrl", "InstanceId"})
         self.assertEqual(self.t["Outputs"]["ConsoleUrl"]["Value"],
                          {"Fn::Sub": "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"})
         untaggable = {"AWS::IAM::InstanceProfile", "AWS::ApiGatewayV2::Integration",
-                      "AWS::ApiGatewayV2::Route", "AWS::EC2::LaunchTemplate"}
+                      "AWS::ApiGatewayV2::Route", "AWS::EC2::LaunchTemplate",
+                      "AWS::EC2::VPCGatewayAttachment", "AWS::EC2::Route",
+                      "AWS::EC2::SubnetRouteTableAssociation", "AWS::EC2::SecurityGroupIngress",
+                      "AWS::ServiceDiscovery::Instance"}
         for name, r in self.t["Resources"].items():
             if r["Type"] in untaggable:
                 continue
@@ -232,11 +338,17 @@ class TemplateTests(unittest.TestCase):
         for name, r in res.items():
             deps = _deps(r.get("Properties", {}), names)
             d = r.get("DependsOn", [])
-            deps |= set([d] if isinstance(d, str) else d)
+            d = set([d] if isinstance(d, str) else d)
+            self.assertLessEqual(d, names, name)
+            deps |= d
             graph[name] = deps
         self.assertIn("Api", graph["Server"])
-        self.assertIn("Server", graph["ServerAddress"])
-        self.assertIn("ServerAddress", graph["RootIntegration"])
+        self.assertIn("InternetRoute", graph["Server"])
+        self.assertIn("Server", graph["ConsoleInstance"])
+        self.assertLessEqual({"Api", "Link", "ConsoleService"}, graph["ConsoleIntegration"])
+        self.assertIn("ConsoleIntegration", graph["DefaultRoute"])
+        self.assertLessEqual({"ServerSecurityGroup", "LinkSecurityGroup"}, graph["ServerIngressFromLink"])
+        self.assertNotIn("LinkSecurityGroup", graph["ServerSecurityGroup"])
         state: dict[str, int] = {}
 
         def visit(n, path):
@@ -354,6 +466,58 @@ class PackageTests(unittest.TestCase):
             self.assertFalse(parts[-1].startswith("test_"), n)
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class PackageSecretTests(unittest.TestCase):
+    """A stray key, token or database in a working folder never ships (review F-08)."""
+
+    def tree(self, tmp: str) -> Path:
+        root = Path(tmp)
+        for folder in package.FOLDERS:
+            (root / folder).mkdir()
+            (root / folder / "__init__.py").write_text("# stand-in\n")
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "-q", str(root)], check=True, env=env)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True, env=env)
+        self.git_env = env
+        return root
+
+    def test_untracked_files_are_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp)
+            (root / "licit" / ".env").write_text("FAKE=1\n")
+            (root / "licit" / "local").mkdir()
+            (root / "licit" / "local" / "broker.key").write_bytes(b"fake")
+            (root / "licit" / "local" / "front.sqlite").write_bytes(b"fake")
+            (root / "licit" / "local" / "gh.sealed").write_bytes(b"fake")
+            (root / "licit" / "stray.py").write_text("# not tracked\n")
+            path = package.build(Path(tmp) / "out" / "licit.tar.gz", root=root)
+            with tarfile.open(path) as tar:
+                names = sorted(m.name for m in tar.getmembers())
+        self.assertEqual(names, sorted(f"{f}/__init__.py" for f in package.FOLDERS))
+
+    def test_a_tracked_secret_stops_the_build(self):
+        for rel in ("licit/sub/broker.key", "licit/.env", "core/front.sqlite", "licit/x.token",
+                    "licit/config.json", "licit/relay/vendors.local.json", "licit/data.bin"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = self.tree(tmp)
+                f = root / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(b"fake")
+                subprocess.run(["git", "-C", str(root), "add", "-f", rel], check=True, env=self.git_env)
+                with self.assertRaises(package.PackageError, msg=rel):
+                    package.build(Path(tmp) / "licit.tar.gz", root=root)
+                self.assertFalse((Path(tmp) / "licit.tar.gz").exists())
+
+    def test_a_folder_that_is_not_a_checkout_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in package.FOLDERS:
+                (root / folder).mkdir()
+                (root / folder / "__init__.py").write_text("# stand-in\n")
+            with self.assertRaises(package.PackageError):
+                package.files(root)
+
+
 class ReleaseTests(unittest.TestCase):
     def test_release_template_matches_bundle_and_is_reproducible(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
@@ -438,8 +602,7 @@ class FakeAws:
     def _stack(self, status):
         return {"Stacks": [{"StackName": "licit", "StackStatus": status, "Outputs": [
             {"OutputKey": "ConsoleUrl", "OutputValue": CONSOLE + "/"},
-            {"OutputKey": "InstanceId", "OutputValue": "i-0fake"},
-            {"OutputKey": "PublicIp", "OutputValue": "203.0.113.7"}]}]}
+            {"OutputKey": "InstanceId", "OutputValue": "i-0fake"}]}]}
 
     def __call__(self, args, *, input=None):
         self.calls.append(list(args))
@@ -570,8 +733,16 @@ class DeployTests(unittest.TestCase):
         self.assertAlmostEqual(p["monthly_usd"], 20.0, delta=1)
         self.assertTrue(all(r["type"] and r["why"] for r in p["resources"]))
         self.assertNotIn("bucket", json.dumps(p["resources"]).lower())
+        words = json.dumps(p["resources"]) + p["cost_note"]
+        self.assertNotIn("Elastic IP", words)
+        self.assertNotIn("fixed address", words)
+        self.assertIn("VPC link", words)
+        self.assertIn("No port is open to the internet", words)
         self.assertEqual({tuple(c[:2]) for c in aws.calls},
                          {("sts", "get-caller-identity"), ("cloudformation", "describe-stacks")})
+
+    def test_every_template_piece_has_plain_words(self):
+        self.assertEqual(set(deploy._PIECES), set(_template()["Resources"]))
 
     def test_list_profiles(self):
         self.assertEqual(deploy.list_profiles(runner=FakeAws()), ["default", "work"])

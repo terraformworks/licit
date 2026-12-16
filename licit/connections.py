@@ -26,6 +26,33 @@ _ITEM_KEYS = frozenset(
     {"name", "connector", "slot", "owner", "workspace", "allowed_resources"}
 )
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+def _mkdir_0700(path: Path) -> None:
+    """Create `path` and any missing parents with mode 0700 without chmodding symlinks."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ValueError("directory path must not be a symlink")
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            if d.is_symlink():
+                raise ValueError("directory path must not be a symlink") from None
+            continue
+        dir_fd = os.open(d, os.O_RDONLY | _NOFOLLOW | _O_DIRECTORY)
+        try:
+            os.fchmod(dir_fd, 0o700)
+        finally:
+            os.close(dir_fd)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -119,12 +146,36 @@ class ConnectionRegistry:
     @contextlib.contextmanager
     def _exclusive_file_lock(self) -> Iterator[None]:
         parent = self._path.parent
-        parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_0700(parent)
         if self._lock_path.is_symlink():
             raise ValueError("registry lock path must not be a symlink")
-        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | _NOFOLLOW, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _NOFOLLOW, 0o600)
+        except FileExistsError:
+            try:
+                fd = os.open(self._lock_path, os.O_RDWR | _NOFOLLOW)
+            except OSError as exc:
+                if self._lock_path.is_symlink():
+                    raise ValueError("registry lock path must not be a symlink") from None
+                raise PermissionError("cannot open registry lock file") from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("registry lock path must be a regular file")
+                if stat.S_IMODE(st.st_mode) & 0o077:
+                    raise PermissionError(
+                        "registry lock file must not be accessible by group or others"
+                    )
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            try:
+                os.fchmod(fd, 0o600)
+            except BaseException:
+                os.close(fd)
+                raise
+        try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -145,6 +196,8 @@ class ConnectionRegistry:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("registry path must be a regular file")
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise PermissionError("registry file must not be accessible by group or others")
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -163,7 +216,7 @@ class ConnectionRegistry:
     def _save_locked(self, conns: dict[str, Connection]) -> None:
         payload = _serialize_registry(conns)
         parent = self._path.parent
-        parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_0700(parent)
         tmp = parent / f".tmp.{self._path.name}.{secrets.token_hex(8)}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
         try:

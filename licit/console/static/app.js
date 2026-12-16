@@ -1,6 +1,8 @@
 'use strict';
 (function () {
-  var MOCK = new URLSearchParams(location.search).get('mock') === '1';
+  // Mock mode (sample data, no network) only on this computer, never on a real console.
+  var LOOPBACK = ['127.0.0.1', 'localhost', '[::1]'].indexOf(location.hostname) >= 0;
+  var MOCK = LOOPBACK && new URLSearchParams(location.search).get('mock') === '1';
   var S = { me: null, csrf: null, pending: { '/claim': null, '/join': null }, panelOpen: false };
   var uid = 0;
 
@@ -70,7 +72,7 @@
     var e = new Error(message || 'Something went wrong. Try again.');
     e.status = status; e.code = code; return e;
   }
-  var NO_CSRF = { '/api/claim': 1, '/api/login': 1, '/api/invites/accept': 1 };
+  var NO_CSRF = { '/api/claim': 1, '/api/login': 1, '/api/invites/accept': 1, '/api/invites/check': 1 };
   function api(method, path, body) {
     if (MOCK) return mockApi(method, path, body);
     var headers = {};
@@ -188,7 +190,7 @@
   function screenJoin() {
     var token = S.pending['/join'];
     if (!token) { show(el('div', { class: 'narrow' }, el('h1', { text: 'Join your team' }), el('p', { text: 'This page needs an invite link. Ask your founder to send you one.' }))); return; }
-    api('GET', '/api/invites/check?token=' + enc(token)).then(function (c) {
+    api('POST', '/api/invites/check', { token: token }).then(function (c) {
       if (!c.valid) { show(el('div', { class: 'narrow' }, el('h1', { text: 'Join your team' }), el('p', { text: 'This invite link is not valid any more. Ask your founder for a new one.' }))); return; }
       var name = field('Your name', { type: 'text', autocomplete: 'name', required: true });
       var pw = field('Password', { type: 'password', autocomplete: 'new-password', required: true, minlength: '8' }, '(at least 8 characters)');
@@ -278,7 +280,7 @@
   function isTeam() { return S.me && S.me.org && S.me.org.mode === 'team'; }
   function screenHome(path) {
     var tabs = [['/tools', 'Tools'], ['/agents', 'Agents'], ['/activity', 'Activity']];
-    if (isTeam()) tabs.push(['/people', 'People']);
+    if (isTeam() && isBoss()) tabs.push(['/people', 'People']);
     var cur = tabs.some(function (t) { return t[0] === path; }) ? path : '/tools';
     var nav = el('nav', { class: 'tabs', 'aria-label': 'Sections' });
     tabs.forEach(function (t) {
@@ -323,7 +325,7 @@
       var add = el('button', { type: 'button', class: 'small', text: 'Add key' });
       add.addEventListener('click', function () {
         add.hidden = true;
-        keyArea.replaceChildren(keyForm(t.name, err));
+        keyArea.replaceChildren(keyForm(t.id || t.name, err));
         keyArea.querySelector('input').focus();
       });
       actions.appendChild(add); actions.appendChild(document.createTextNode(' '));
@@ -332,10 +334,11 @@
     del.addEventListener('click', function () {
       if (!window.confirm('Delete ' + t.name + '? Agents will lose access to it.')) return;
       busy(del, true);
-      api('DELETE', '/api/tools/' + enc(t.name)).then(reload, function (e) { fail(err, e); busy(del, false); });
+      api('DELETE', '/api/tools/' + enc(t.id || t.name)).then(reload, function (e) { fail(err, e); busy(del, false); });
     });
     actions.appendChild(del);
-    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: t.name }), actions), tags, keyArea, err);
+    var agentName = (t.id && t.id !== t.name) ? el('p', { class: 'small muted', text: 'Your agents call it ' + t.id + '.' }) : null;
+    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: t.name }), actions), tags, agentName, keyArea, err);
   }
   function keyForm(name, err) {
     var key = field('Key', { type: 'password', autocomplete: 'off', required: true });
@@ -356,10 +359,10 @@
     var kind = el('select', { id: 'kindsel' },
       el('option', { value: 'github', text: 'GitHub' }), el('option', { value: 'linear', text: 'Linear' }),
       el('option', { value: 'other', text: 'Another tool by address' }));
-    var name = field('Name', { type: 'text', required: true, placeholder: 'for example: work-github' });
+    var name = field('Name', { type: 'text', required: true, placeholder: 'for example: workgithub' }, '(lowercase letters and digits)');
     var scope = el('select', { id: 'scopesel' }, el('option', { value: 'shared', text: 'Shared with everyone' }), el('option', { value: 'private', text: 'Private to me' }));
     var ws = field('Workspace', { type: 'text' }, '(the GitHub owner, or your Linear workspace)');
-    var repos = field('Repos', { type: 'text', placeholder: 'repo-one, repo-two' }, '(separate with commas)');
+    var repos = field('Repos or teams', { type: 'text', placeholder: 'for example: acme/app, acme/docs' }, '(separate with commas)');
     var key = field('Key', { type: 'password', autocomplete: 'off' }, '(stays in the safe; never shown again)');
     var target = field('Vendor name or https address', { type: 'text', placeholder: 'for example: notion or https://mcp.example.com' });
     var keyed = el('div', {}, ws.wrap, repos.wrap, key.wrap);
@@ -399,9 +402,9 @@
       }
       var list = repos.input.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
       var secret = key.input.value;
-      api('POST', '/api/tools', { connector: kind.value, name: nm, scope: scope.value, workspace: ws.input.value.trim(), resources: list }).then(function () {
+      api('POST', '/api/tools', { connector: kind.value, name: nm, scope: scope.value, workspace: ws.input.value.trim(), resources: list }).then(function (made) {
         if (!secret) return null;
-        return api('POST', '/api/tools/' + enc(nm) + '/key', { value: secret }).then(null, function () {
+        return api('POST', '/api/tools/' + enc((made && made.id) || nm) + '/key', { value: secret }).then(null, function () {
           throw ApiError(0, 'key', 'The tool was added, but its key was not saved. Use Add key on its card.');
         });
       }).then(function () { key.input.value = ''; secret = null; S.panelOpen = false; reload(); },
@@ -518,8 +521,8 @@
       var mockIn = new URLSearchParams(location.search).get('in') === '1';
       M = { claimed: claimed, signed: mockIn, orgSet: mockIn, mode: mockIn ? 'team' : null, orgName: mockIn ? 'Sample team' : null,
         tools: [
-          { name: 'work-github', kind: 'connector', connector: 'github', scope: 'shared', owner: null, key_set: true, commands: 12, held: 2, granted: true },
-          { name: 'my-linear', kind: 'connector', connector: 'linear', scope: 'private', owner: 'p1', key_set: false, commands: 8, held: 0, granted: true },
+          { name: 'workgithub', kind: 'connector', connector: 'github', scope: 'shared', owner: null, key_set: true, commands: 12, held: 2, granted: true },
+          { name: 'mylinear', id: 'mylinearx0a1b2c3d', kind: 'connector', connector: 'linear', scope: 'private', owner: 'p1', key_set: false, commands: 8, held: 0, granted: true },
           { name: 'notion', kind: 'mcp', connector: 'notion', scope: 'shared', owner: null, key_set: true, commands: 20, held: 0, granted: true }],
         agents: [{ person: 'p1', name: 'laptop', state: 'active', created: '2026-12-15T09:00:00Z', last_seen: '2026-12-16T05:00:00Z' },
           { person: 'p1', name: 'old-box', state: 'stopped', created: '2026-12-10T09:00:00Z', last_seen: null }],
@@ -546,24 +549,24 @@
       var em = /example\.test$/.test(body.email) && body.email.charAt(0) < 'm';
       return ok({ invite_url: 'https://licit.example.test/#/join?token=mock-token', emailed: em });
     }
-    if (path.indexOf('/api/invites/check') === 0) return ok({ valid: true, email: 'new@example.test', org: 'Mock Team' });
+    if (path === '/api/invites/check') return ok({ valid: true, email: 'new@example.test', org: 'Mock Team' });
     if (path === '/api/invites/accept') { M.signed = true; M.orgSet = true; M.mode = 'team'; M.orgName = 'Mock Team'; return ok({ ok: true }); }
     if ((m = path.match(/^\/api\/people\/([^/]+)\/(stop|lift)$/))) {
       M.people.forEach(function (p) { if (p.person === decodeURIComponent(m[1])) p.state = m[2] === 'stop' ? 'stopped' : 'active'; }); return ok({ ok: true });
     }
     if (path === '/api/tools' && method === 'GET') return ok({ tools: M.tools, available: [] });
     if (path === '/api/tools' && method === 'POST') {
-      M.tools.push({ name: body.name, kind: 'connector', connector: body.connector, scope: body.scope, owner: null, key_set: false, commands: 5, held: 0, granted: true }); return ok({ ok: true });
+      M.tools.push({ name: body.name, id: body.name, kind: 'connector', connector: body.connector, scope: body.scope, owner: null, key_set: false, commands: 5, held: 0, granted: true }); return ok({ ok: true, name: body.name, id: body.name });
     }
     if (path === '/api/tools/connect') {
       if (/^fail/.test(body.target)) return bad(409, 'relay_unavailable', 'x');
       return ok({ authorize_url: 'https://vendor.example.test/authorize' });
     }
     if ((m = path.match(/^\/api\/tools\/([^/]+)\/key$/))) {
-      M.tools.forEach(function (t) { if (t.name === decodeURIComponent(m[1])) t.key_set = true; }); return ok({ ok: true });
+      M.tools.forEach(function (t) { if ((t.id || t.name) === decodeURIComponent(m[1])) t.key_set = true; }); return ok({ ok: true });
     }
     if ((m = path.match(/^\/api\/tools\/([^/]+)$/)) && method === 'DELETE') {
-      M.tools = M.tools.filter(function (t) { return t.name !== decodeURIComponent(m[1]); }); return ok({ ok: true });
+      M.tools = M.tools.filter(function (t) { return (t.id || t.name) !== decodeURIComponent(m[1]); }); return ok({ ok: true });
     }
     if (path === '/api/agents') return ok({ agents: M.agents, pending: M.pending });
     if (path === '/api/pairings/approve') {

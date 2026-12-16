@@ -6,6 +6,8 @@ HTTP server on `cfg.oauth_port` inside the front process:
 - `GET /oauth/client.json`: Licit's public OAuth client document (https origins only).
 - `GET /oauth/callback?state=&code=&iss=`: finishes a connect through the relay.
 - `POST /internal/connect`: console only, header `x-licit-console`.
+- `POST /internal/disconnect`: console only, same header. Removes a relay connection
+  (and its token in the relay's safe) when the relay agrees the person may.
 
 Rules kept here: the code is never echoed, the query string is never logged, and
 `state`, `code` and `iss` are size-capped and character-checked before forwarding.
@@ -46,6 +48,10 @@ MAX_QUERY = 8 * 1024
 PAGE_OK_PRIVATE = "Connected. You can close this tab."
 PAGE_OK_SHARED = "Connected. An admin now chooses who gets it. You can close this tab."
 PAGE_FAIL = "That link didn't work. Run connect again."
+AGENT_PRIVATE_NOTE = (
+    "This is a private tool, only for you. "
+    "An admin connects shared tools from the dashboard."
+)
 
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -157,7 +163,9 @@ class ConnectRoutes:
 
     # ------------------------------------------------------------ begin
 
-    def begin(self, person: Any, target: Any, name: Any, private: Any) -> str:
+    def begin(
+        self, person: Any, target: Any, name: Any, private: Any, admin: Any = False
+    ) -> str:
         """Start a connect. Returns the vendor's authorize URL or raises `ConnectRefused`."""
         if not valid_person(person):
             raise ConnectRefused("bad_person", "That person is not known.", 400)
@@ -174,13 +182,15 @@ class ConnectRoutes:
             )
         if not isinstance(private, bool):
             raise ConnectRefused("bad_request", "Say whether the tool is private.", 400)
+        if not isinstance(admin, bool):
+            raise ConnectRefused("bad_request", "Say whether the caller is an admin.", 400)
         try:
             known = self._store.has_person(person)
         except Exception:  # noqa: BLE001
             known = False
         if not known:
             raise ConnectRefused("bad_person", "That person is not known.", 400)
-        if name is not None:
+        if not private and admin and name is not None:
             try:
                 taken = self._store.engine_for_connection(name)
             except Exception:  # noqa: BLE001
@@ -191,6 +201,8 @@ class ConnectRoutes:
         params: dict[str, Any] = {"target": target.strip(), "private": private}
         if name is not None:
             params["name"] = name
+        if not private:
+            params["admin"] = admin
         reply = self._link.control("begin_connect", person, params)
         if not reply.ok:
             if reply.error == "unavailable":
@@ -219,11 +231,41 @@ class ConnectRoutes:
         return auth_url
 
     def connect(self, person: str, target: str, name: str | None, private: bool) -> dict:
-        """`LicitDoor(connect=...)` hook. Returns {"authorize_url"} or {"error","message"}."""
+        """`LicitDoor(connect=...)` hook. An agent-started connect is always private."""
+        _ = private
         try:
-            return {"authorize_url": self.begin(person, target, name, private)}
+            return {
+                "authorize_url": self.begin(person, target, name, True),
+                "note": AGENT_PRIVATE_NOTE,
+            }
         except ConnectRefused as exc:
             return {"error": exc.code, "message": exc.message}
+
+    # ------------------------------------------------------------ disconnect
+
+    def disconnect(self, person: Any, name: Any, admin: Any = False) -> None:
+        """Remove relay connection `name` for `person`. Raises `ConnectRefused`.
+
+        The relay decides: a private connection only by its owner, a shared one only
+        with the console's admin flag. Any refusal reads as "not found", so this never
+        says whether someone else's private connection exists.
+        """
+        if not valid_person(person) or not isinstance(admin, bool):
+            raise ConnectRefused("bad_request", "Send person, name and admin.", 400)
+        if not valid_connection_name(name):
+            raise ConnectRefused("not_found", "That tool was not found.", 404)
+        reply = self._link.control("disconnect", person, {"name": name, "admin": admin})
+        if not reply.ok:
+            if reply.error == "unavailable":
+                raise ConnectRefused(
+                    "relay_unavailable", "The connector service is not answering. Try again soon.", 409
+                )
+            raise ConnectRefused("not_found", "That tool was not found.", 404)
+        try:
+            self._refresh()
+        except Exception:  # noqa: BLE001 - the periodic refresh catches up
+            log.warning("disconnect: refresh_relay failed")
+        log.info("disconnected")
 
     # ------------------------------------------------------------ finish
 
@@ -308,7 +350,7 @@ class ConnectRoutes:
 
         if owner is None and not private:
             log.info("connect finished: shared, waiting for an admin")
-            return PAGE_OK_SHARED
+            return f"{PAGE_OK_SHARED} Tool: {name}."
         if owner != person or not private:
             log.warning("connect finish: owner mismatch")
             return PAGE_FAIL
@@ -325,7 +367,7 @@ class ConnectRoutes:
             log.warning("connect finish: grant failed")
             return PAGE_FAIL
         log.info("connect finished: private, granted to its owner")
-        return PAGE_OK_PRIVATE
+        return f"{PAGE_OK_PRIVATE} Tool: {name}."
 
     # ------------------------------------------------------------ client document
 
@@ -414,7 +456,7 @@ def _make_handler(routes: ConnectRoutes) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.partition("?")[0]
-            if path != "/internal/connect":
+            if path not in ("/internal/connect", "/internal/disconnect"):
                 self._not_found()
                 return
             if not routes.console_ok(self.headers.get(CONSOLE_HEADER)):
@@ -431,13 +473,20 @@ def _make_handler(routes: ConnectRoutes) -> type[BaseHTTPRequestHandler]:
                 body = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeDecodeError):
                 body = None
-            if not isinstance(body, dict) or set(body) - {"person", "target", "name", "private"}:
+            if path == "/internal/disconnect":
+                self._disconnect(body)
+                return
+            if not isinstance(body, dict) or set(body) - {"person", "target", "name", "private", "admin"}:
                 self._json(400, {"error": "bad_request", "message": "Send person, target, name and private."})
+                return
+            admin = body.get("admin", False)
+            if not isinstance(admin, bool):
+                self._json(400, {"error": "bad_request", "message": "admin must be true or false."})
                 return
             try:
                 url = routes.begin(
                     body.get("person"), body.get("target"), body.get("name"),
-                    body.get("private", False),
+                    body.get("private", False), admin=admin,
                 )
             except ConnectRefused as exc:
                 self._json(exc.status, {"error": exc.code, "message": exc.message})
@@ -447,6 +496,21 @@ def _make_handler(routes: ConnectRoutes) -> type[BaseHTTPRequestHandler]:
                 self._json(409, {"error": "relay_unavailable", "message": "The connector service is not answering."})
                 return
             self._json(200, {"authorize_url": url})
+
+        def _disconnect(self, body: Any) -> None:
+            if not isinstance(body, dict) or set(body) - {"person", "name", "admin"}:
+                self._json(400, {"error": "bad_request", "message": "Send person, name and admin."})
+                return
+            try:
+                routes.disconnect(body.get("person"), body.get("name"), body.get("admin", False))
+            except ConnectRefused as exc:
+                self._json(exc.status, {"error": exc.code, "message": exc.message})
+                return
+            except Exception:  # noqa: BLE001
+                log.warning("disconnect: fault")
+                self._json(409, {"error": "relay_unavailable", "message": "The connector service is not answering."})
+                return
+            self._json(200, {"ok": True})
 
         def _refuse(self) -> None:
             self._not_found()

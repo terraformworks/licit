@@ -48,6 +48,6 @@ claude mcp add licit -- licit mcp
 - A pasted key goes browser → HTTPS → console → safe. It passes through the console's memory. It is never stored outside the safe, never logged, and never sent to the front.
 - Sign-in is email and password, not passkeys.
 - Read-only tools only. No writes.
-- One server, one region. On AWS every part runs on the same server, as separate OS users.
+- One server, one region. On AWS every part runs on the same server. The broker and the relay (which hold keys) run as their own OS users; the front and the console share one, so a break-in to either can act as the other (see `V0.md`).
 - A new tool can take up to 15 seconds to show up for agents.
 - Invites are emailed only when a Resend key is set. Otherwise the console shows the link to copy.

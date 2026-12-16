@@ -10,8 +10,10 @@ from __future__ import annotations
 import hmac
 import html
 import http.server
+import io
 import math
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
@@ -22,6 +24,8 @@ from .ports import SafeWriter, valid_person, valid_slot
 
 MAX_BODY_BYTES = 32 * 1024
 DEFAULT_TTL_S = 120.0
+DEFAULT_REQUEST_TIMEOUT_S = 5.0
+_MAX_CONCURRENT_HANDLERS = 16
 _SAVED_BODY = b"Saved. You can close this tab."
 _NOT_FOUND_BODY = b"Not found."
 
@@ -29,15 +33,35 @@ _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Cache-Control", "no-store"),
     (
         "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     ),
+    ("X-Frame-Options", "DENY"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
 )
 
 
-def _render_form(slot: str, owner: str | None) -> bytes:
+class _DeadlineSocketIO(io.RawIOBase):
+    """Socket reader that enforces one total monotonic deadline across all reads."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
+
+
+def _render_form(slot: str, owner: str | None, form_nonce: str) -> bytes:
     escaped_slot = html.escape(slot, quote=True)
+    escaped_nonce = html.escape(form_nonce, quote=True)
     scope = (
         f"private ({html.escape(owner, quote=True)})"
         if owner is not None
@@ -55,6 +79,7 @@ def _render_form(slot: str, owner: str | None) -> bytes:
         f"<h1>Set key for <code>{escaped_slot}</code></h1>"
         f"<p>Scope: {scope}. This page works once.</p>"
         "<form method=\"post\" action=\"\">"
+        f"<input type=\"hidden\" name=\"csrf\" value=\"{escaped_nonce}\">"
         "<label for=\"v\">Value</label>"
         "<input id=\"v\" name=\"value\" type=\"password\" autocomplete=\"off\" required autofocus>"
         "<button type=\"submit\">Save</button>"
@@ -66,6 +91,27 @@ def _render_form(slot: str, owner: str | None) -> bytes:
 class _SilentHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+
+    def __init__(self, server_address: Any, RequestHandlerClass: Any) -> None:
+        self._handler_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_HANDLERS)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._handler_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handler_sem.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handler_sem.release()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Never print request tracebacks to stderr.
@@ -82,9 +128,10 @@ class PastePage:
         slot: str,
         owner: str | None = None,
         ttl_s: float = DEFAULT_TTL_S,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.monotonic,
         port: int = 0,
         bind_all: bool = False,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     ) -> None:
         if not isinstance(writer, SafeWriter):
             raise TypeError("writer must implement SafeWriter")
@@ -102,14 +149,23 @@ class PastePage:
             raise ValueError("port must be an integer between 0 and 65535")
         if type(bind_all) is not bool:
             raise TypeError("bind_all must be a bool")
+        if (
+            isinstance(request_timeout_s, bool)
+            or not isinstance(request_timeout_s, (int, float))
+            or not math.isfinite(request_timeout_s)
+            or request_timeout_s <= 0
+        ):
+            raise ValueError("request_timeout_s must be a positive number")
 
         self._writer = writer
         self._slot = slot
         self._owner = owner
         self._clock = clock
+        self._request_timeout_s = float(request_timeout_s)
         self._deadline = float(clock()) + float(ttl_s)
         self._page_id = secrets.token_urlsafe(24)
-        self._form_body = _render_form(slot, owner)
+        self._form_nonce = secrets.token_urlsafe(24)
+        self._form_body = _render_form(slot, owner, self._form_nonce)
 
         self._lock = threading.Lock()
         self._used = False
@@ -121,6 +177,16 @@ class PastePage:
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = page._request_timeout_s
+
+            def setup(self) -> None:
+                self._req_deadline = time.monotonic() + page._request_timeout_s
+                super().setup()
+                old_rfile = self.rfile
+                self.rfile = io.BufferedReader(
+                    _DeadlineSocketIO(self.connection, self._req_deadline)
+                )
+                old_rfile.close()
 
             def version_string(self) -> str:
                 return "licit"
@@ -147,6 +213,7 @@ class PastePage:
                 content_type: str,
                 send_body: bool = True,
             ) -> None:
+                self.connection.settimeout(min(page._request_timeout_s, 5.0))
                 self.send_response(status)
                 for name, val in _SECURITY_HEADERS:
                     self.send_header(name, val)
@@ -180,11 +247,23 @@ class PastePage:
                     if len(origins) != 1 or origins[0].strip().lower() != f"http://{host}":
                         return False
 
+                sfs_headers = self.headers.get_all("Sec-Fetch-Site")
+                if sfs_headers is not None:
+                    if len(sfs_headers) != 1 or sfs_headers[0].strip().lower() not in (
+                        "same-origin",
+                        "none",
+                    ):
+                        return False
+
                 path = self.path
                 if not path.startswith("/k/") or "?" in path or "#" in path:
                     return False
                 candidate = path[3:]
-                if "/" in candidate or not hmac.compare_digest(candidate, page._page_id):
+                if "/" in candidate or not candidate.isascii():
+                    return False
+                if not hmac.compare_digest(
+                    candidate.encode("ascii"), page._page_id.encode("ascii")
+                ):
                     return False
 
                 if page._is_dead():
@@ -199,6 +278,14 @@ class PastePage:
 
             def do_POST(self) -> None:
                 if not self._check_request_allowed():
+                    self._refuse()
+                    return
+                ct_headers = self.headers.get_all("Content-Type")
+                if not ct_headers or len(ct_headers) != 1:
+                    self._refuse()
+                    return
+                media_type = ct_headers[0].split(";", 1)[0].strip().lower()
+                if media_type != "application/x-www-form-urlencoded":
                     self._refuse()
                     return
                 if self.headers.get_all("Transfer-Encoding") is not None:
@@ -217,7 +304,11 @@ class PastePage:
                     self._refuse()
                     return
 
-                raw_body = self.rfile.read(length)
+                try:
+                    raw_body = self.rfile.read(length)
+                except OSError:
+                    self.close_connection = True
+                    return
                 if len(raw_body) != length or len(raw_body) > MAX_BODY_BYTES:
                     del raw_body
                     self._refuse()
@@ -231,7 +322,17 @@ class PastePage:
                         decoded, keep_blank_values=True, strict_parsing=False
                     )
                     del decoded
-                    if set(parsed) != {"value"} or len(parsed["value"]) != 1:
+                    if (
+                        set(parsed) != {"value", "csrf"}
+                        or len(parsed["value"]) != 1
+                        or len(parsed["csrf"]) != 1
+                    ):
+                        self._refuse()
+                        return
+                    submitted_csrf = parsed["csrf"][0]
+                    if not submitted_csrf.isascii() or not hmac.compare_digest(
+                        submitted_csrf.encode("ascii"), page._form_nonce.encode("ascii")
+                    ):
                         self._refuse()
                         return
                     val = parsed["value"][0]

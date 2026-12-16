@@ -176,7 +176,7 @@ class V0EndToEnd(unittest.TestCase):
         self.assertFalse(inv["emailed"], "no mail key is set, so nothing should be emailed")
         frag = urlsplit(inv["invite_url"]).fragment  # "/join?token=..."
         token = parse_qs(frag.split("?", 1)[1])["token"][0]
-        check = self.ok(self.mate, "GET", f"/api/invites/check?token={token}")
+        check = self.ok(self.mate, "POST", "/api/invites/check", {"token": token})
         self.assertEqual((check["valid"], check["email"]), (True, "mate@example.com"))
         self.ok(self.mate, "POST", "/api/invites/accept", {"token": token, "name": "Mo Mate",
                                                           "password": "fake-pass-mate-1234"})

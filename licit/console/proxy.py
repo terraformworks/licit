@@ -12,7 +12,10 @@ from urllib.parse import urlsplit
 
 MAX_BODY = 1024 * 1024
 TIMEOUT_S = 60
-_PASS_BACK = ("content-type", "location", "cache-control")
+_PASS_BACK = ("content-type", "location", "cache-control",
+              # The upstream's own security headers (the OAuth callback page sets them).
+              "content-security-policy", "x-frame-options", "x-content-type-options",
+              "referrer-policy")
 
 
 def target_for(cfg, path: str) -> str | None:

@@ -10,8 +10,10 @@ describe calls, and masks every refusal to `403 {"ok":false,"error":"denied"}`.
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import json
+import math
 import re
 import socket
 import threading
@@ -21,15 +23,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import signing, wire
-from .ledger import Ledger, LedgerUnavailable
+from .ledger import MAX_FIELD_LEN, Ledger, LedgerUnavailable
 from .link import reply_to_wire
 from .ports import BrokerReply, Engine
 
 DEFAULT_MAX_REPLY_BYTES = 1_500_000
+DEFAULT_REQUEST_TIMEOUT_S = 10.0
+_MAX_CONCURRENT_HANDLERS = 32
 _HEALTHZ_BODY = b'{"ok":true}'
 _DENIED_BODY = b'{"ok":false,"error":"denied"}'
 _KID_RE = re.compile(r"^[0-9a-f]{%d}$" % signing.KEY_ID_HEX)
 _DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+class _DeadlineSocketIO(io.RawIOBase):
+    """Socket reader that enforces one total monotonic deadline across all reads."""
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+        return self._sock.recv_into(b)
 
 
 def _is_loopback(host: str) -> bool:
@@ -70,9 +92,30 @@ def _encode_reply(reply: BrokerReply) -> bytes:
 
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = False
     daemon_threads = True
     request_queue_size = 64
+
+    def __init__(self, server_address: Any, RequestHandlerClass: Any) -> None:
+        self._handler_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_HANDLERS)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._handler_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._handler_sem.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handler_sem.release()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Never print tracebacks, bodies or request data to stderr.
@@ -99,6 +142,7 @@ class EngineServer:
         allow_non_loopback: bool = False,
         clock: Callable[[], float] = time.time,
         max_reply_bytes: int = DEFAULT_MAX_REPLY_BYTES,
+        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     ) -> None:
         if not isinstance(engine, Engine) or not callable(getattr(engine, "handle", None)):
             raise ValueError("engine must implement ports.Engine")
@@ -130,6 +174,13 @@ class EngineServer:
             raise ValueError("clock must be callable")
         if type(max_reply_bytes) is not int or max_reply_bytes <= 0:
             raise ValueError("max_reply_bytes must be a positive integer")
+        if (
+            isinstance(request_timeout_s, bool)
+            or not isinstance(request_timeout_s, (int, float))
+            or not math.isfinite(request_timeout_s)
+            or request_timeout_s <= 0
+        ):
+            raise ValueError("request_timeout_s must be a positive finite number")
 
         self._engine = engine
         self._audience = audience
@@ -140,6 +191,7 @@ class EngineServer:
         self._bind = bind
         self._clock = clock
         self._max_reply_bytes = max_reply_bytes
+        self._request_timeout_s = float(request_timeout_s)
 
         self._lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
@@ -224,9 +276,16 @@ class EngineServer:
             self._safe_refuse("malformed", kid=None, now=now)
             return 403, _DENIED_BODY
 
+        if isinstance(opened, wire.OpenedOp) and (
+            len(opened.frame.principal) > MAX_FIELD_LEN
+            or len(opened.frame.operation) > MAX_FIELD_LEN
+        ):
+            self._safe_refuse("malformed", kid=opened.kid, now=now)
+            return 403, _DENIED_BODY
+
         try:
             claimed = self._ledger.claim(opened.ref, opened.exp, now)
-        except LedgerUnavailable:
+        except (LedgerUnavailable, ValueError):
             return 200, _encode_reply(BrokerReply.unavailable(reason="broker_fault"))
 
         if not claimed:
@@ -294,7 +353,7 @@ class EngineServer:
         outcome = "ok" if reply.ok else str(reply.error)
         try:
             self._ledger.record(ref, principal, operation, outcome, now=now)
-        except LedgerUnavailable:
+        except (LedgerUnavailable, ValueError):
             return 200, _encode_reply(BrokerReply.unavailable(reason="broker_fault"))
 
         return 200, payload
@@ -335,7 +394,16 @@ class EngineServer:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            timeout = 10.0
+            timeout = outer._request_timeout_s
+
+            def setup(self) -> None:
+                self._req_deadline = time.monotonic() + outer._request_timeout_s
+                super().setup()
+                old_rfile = self.rfile
+                self.rfile = io.BufferedReader(
+                    _DeadlineSocketIO(self.connection, self._req_deadline)
+                )
+                old_rfile.close()
 
             def version_string(self) -> str:
                 return "licit"
@@ -359,6 +427,7 @@ class EngineServer:
                 self, status: int, body: bytes, *, content_type: str | None = None
             ) -> None:
                 self.close_connection = True
+                self.connection.settimeout(min(outer._request_timeout_s, 10.0))
                 self.send_response(status)
                 if content_type is not None:
                     self.send_header("Content-Type", content_type)
@@ -413,7 +482,11 @@ class EngineServer:
                     body = self.rfile.read(content_length)
                 except OSError:
                     outer._safe_refuse("malformed", kid=None, now=outer._now())
-                    self._send_denied()
+                    self.close_connection = True
+                    try:
+                        self._send_denied()
+                    except OSError:
+                        pass
                     return
 
                 if len(body) != content_length:

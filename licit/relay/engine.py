@@ -1,20 +1,26 @@
-"""RelayEngine: `licit.ports.Engine` and signed control dispatch for MCP relay.
+"""RelayEngine: `licit.ports.Engine`, `ControlEngine`, and `0600` record persistence.
 
-Inferred · Builder E, 16 Dec 2026 (updated for rulings F-03, F-04 and F-07).
-- Enforces connection existence, private connection ownership, offered status
-  and accepted tool pin match (`denied` otherwise). Ignores `grant.workspace`
-  and `grant.resources` (F-03).
-- Reads `Safe` slots with `owner=connection.owner` everywhere so a private slot
-  cannot be opened as a shared one (F-07).
-- Exposes `control(action, person, params) -> BrokerReply` for `begin_connect`,
-  `finish_connect`, `relist`, `approve_change`, `disconnect` and
-  `client_metadata` without opening any public route on the relay (F-03).
-- Never raises and never leaks credentials, headers or exception text.
+Inferred · Builder E, 16 Dec 2026 (updated for fix round 1: B1, H2, M4, M5, M8, M9).
+- Enforces connection existence, private connection ownership, `within_ceiling`,
+  non-empty owner-matched safe slot, offered status and accepted tool pin match
+  (`denied` otherwise).
+- Reads `Safe` slots with `owner=connection.owner` everywhere and coordinates
+  single-flight per-slot refresh via `OAuthManager` (F-07, M8).
+- Persists non-secret connection records (name, owner, vendor, URL, accepted
+  pins and held/failed-relist state) atomically in a `0600` file when
+  `records_path` is supplied, restoring pins strictly from disk on restart and
+  offering nothing when a connection's slot is empty (M9).
+- Exposes `control(action, person, params) -> BrokerReply` enforcing `person`
+  presence on all state-changing actions, per-owner private IDs, and
+  `params.get("admin") is True` on shared connections (B1, H2, M4).
 """
 
 from __future__ import annotations
 
 import math
+import os
+import secrets
+import stat
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -36,8 +42,12 @@ from licit.ports import (
     Engine,
     Safe,
     SafeWriter,
+    belongs_to,
+    is_private_id,
     valid_connection_name,
     valid_person,
+    valid_shared_name,
+    valid_slot,
 )
 
 from .catalog import ChangeNote, ConnectionCatalog, RelayToolRecord
@@ -52,6 +62,8 @@ from .mcp_client import (
     McpError,
     Resolver,
     canonical_json,
+    canonical_resource_url,
+    strict_json_loads,
 )
 from .oauth import (
     OAuthError,
@@ -59,12 +71,13 @@ from .oauth import (
     TokenBindingError,
     client_metadata_document,
 )
-from .vendors import RegistryFetch, Vendor
+from .vendors import Vendor
 
 if TYPE_CHECKING:
     from .connect import RelayConnect
 
 _TRUNCATED_SUFFIX = "\n[truncated]"
+MAX_RECORDS_FILE_BYTES = 16 * 1024 * 1024
 CONTROL_ACTIONS: frozenset[str] = frozenset(
     {
         "begin_connect",
@@ -146,6 +159,228 @@ def shape_vendor_reply(vendor_result: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+# ------------------------------------------------ 0600 connection record store
+
+
+def _read_records_file(
+    path: Path,
+    *,
+    allow_loopback_http: bool,
+) -> dict[str, RelayConnectionState]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {}
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("relay records path must be a regular file")
+        if (st.st_mode & 0o077) != 0:
+            raise PermissionError("relay records file must have 0600 permissions")
+        if st.st_size > MAX_RECORDS_FILE_BYTES:
+            raise ValueError("relay records file exceeds size cap")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            piece = os.read(fd, 65536)
+            if not piece:
+                break
+            total += len(piece)
+            if total > MAX_RECORDS_FILE_BYTES:
+                raise ValueError("relay records file exceeds size cap")
+            chunks.append(piece)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    doc = strict_json_loads(raw)
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        raise ValueError("unsupported relay records version")
+    items = doc.get("connections")
+    if not isinstance(items, list):
+        raise ValueError("relay records missing connections list")
+
+    loaded: dict[str, RelayConnectionState] = {}
+    seen_slots: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, dict) or set(entry) - {
+            "name",
+            "slot",
+            "owner",
+            "workspace",
+            "allowed_resources",
+            "vendor",
+            "relist_failed",
+            "tools",
+        }:
+            raise ValueError("malformed connection record")
+
+        name = entry.get("name")
+        slot = entry.get("slot")
+        owner = entry.get("owner")
+        workspace = entry.get("workspace")
+        raw_allowed = entry.get("allowed_resources")
+        relist_failed = entry.get("relist_failed", False)
+        vendor_obj = entry.get("vendor")
+        tools_obj = entry.get("tools")
+
+        if not valid_connection_name(name) or not valid_slot(slot):
+            raise ValueError("invalid persisted connection or slot name")
+        assert isinstance(name, str) and isinstance(slot, str)
+        if slot != f"relay-{name}":
+            raise ValueError("persisted slot must match connection name")
+        if owner is None:
+            if not valid_shared_name(name):
+                raise ValueError("shared connection record has private ID shape")
+        else:
+            if not valid_person(owner) or not belongs_to(name, owner):
+                raise ValueError("private connection record fails owner tag check")
+
+        allowed_res: frozenset[str] | None
+        if raw_allowed is None:
+            allowed_res = None
+        elif isinstance(raw_allowed, list) and raw_allowed and all(
+            isinstance(r, str) and r.strip() for r in raw_allowed
+        ):
+            allowed_res = frozenset(raw_allowed)
+        else:
+            raise ValueError("invalid persisted allowed_resources")
+
+        if not isinstance(vendor_obj, dict) or set(vendor_obj) - {
+            "name",
+            "domain",
+            "mcp_url",
+            "listed",
+            "scopes",
+        }:
+            raise ValueError("invalid persisted vendor object")
+        v_name = vendor_obj.get("name")
+        v_domain = vendor_obj.get("domain")
+        v_url = vendor_obj.get("mcp_url")
+        v_listed = vendor_obj.get("listed")
+        v_scopes_raw = vendor_obj.get("scopes")
+        if (
+            not isinstance(v_name, str)
+            or not isinstance(v_domain, str)
+            or not isinstance(v_url, str)
+            or v_listed is not True
+        ):
+            raise ValueError("invalid persisted vendor fields")
+        norm_url = canonical_resource_url(v_url, allow_loopback_http=allow_loopback_http)
+        v_scopes: tuple[str, ...] | None
+        if v_scopes_raw is None:
+            v_scopes = None
+        elif isinstance(v_scopes_raw, list) and all(isinstance(s, str) for s in v_scopes_raw):
+            v_scopes = tuple(v_scopes_raw)
+        else:
+            raise ValueError("invalid persisted vendor scopes")
+
+        vendor = Vendor(
+            name=v_name,
+            domain=v_domain,
+            mcp_url=norm_url,
+            listed=True,
+            source="list",
+            scopes=v_scopes,
+        )
+        if not isinstance(tools_obj, list):
+            raise ValueError("invalid persisted tools list")
+
+        catalog = ConnectionCatalog.from_persisted(
+            name,
+            tools_obj,
+            listed=True,
+            relist_failed=relist_failed,
+        )
+        conn = Connection(
+            name=name,
+            connector="relay",
+            slot=slot,
+            owner=owner,
+            workspace=workspace,
+            allowed_resources=allowed_res,
+        )
+        if name in loaded or slot in seen_slots:
+            raise ValueError("duplicate persisted connection or slot")
+        seen_slots.add(slot)
+        loaded[name] = RelayConnectionState(
+            connection=conn,
+            vendor=vendor,
+            catalog=catalog,
+        )
+    return loaded
+
+
+def _write_records_file_atomic(
+    path: Path,
+    states: Mapping[str, RelayConnectionState],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    serialized_conns: list[dict[str, Any]] = []
+    for _, st in sorted(states.items()):
+        c = st.connection
+        v = st.vendor
+        serialized_conns.append(
+            {
+                "name": c.name,
+                "slot": c.slot,
+                "owner": c.owner,
+                "workspace": c.workspace,
+                "allowed_resources": (
+                    sorted(c.allowed_resources)
+                    if c.allowed_resources is not None
+                    else None
+                ),
+                "vendor": {
+                    "name": v.name,
+                    "domain": v.domain,
+                    "mcp_url": v.mcp_url,
+                    "listed": True,
+                    "scopes": list(v.scopes) if v.scopes is not None else None,
+                },
+                "relist_failed": st.catalog.relist_failed,
+                "tools": st.catalog.to_persisted(),
+            }
+        )
+
+    if path.is_symlink():
+        raise PermissionError("relay records path must not be a symlink")
+    payload = canonical_json({"version": 1, "connections": serialized_conns}) + b"\n"
+    tmp_path = path.with_name(f".{path.name}.tmp-{secrets.token_hex(8)}")
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, open_flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to relay records file")
+            written += n
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 @dataclass
 class RelayConnectionState:
     connection: Connection
@@ -185,7 +420,7 @@ class RelayEngine(Engine, ControlEngine):
         safe: Safe,
         oauth: OAuthManager,
         safe_writer: SafeWriter | None = None,
-        registry_fetch: RegistryFetch | None = None,
+        records_path: Path | str | None = None,
         vendors_path: Path | str | None = None,
         extra_listed_vendors: Sequence[Vendor] = (),
         timeout: float = DEFAULT_TIMEOUT_S,
@@ -218,8 +453,17 @@ class RelayEngine(Engine, ControlEngine):
         self._max_tools = max_tools
         self._allow_loopback_http = bool(allow_loopback_http)
         self._resolver = resolver
+        self._records_path: Path | None = (
+            Path(records_path) if records_path is not None else None
+        )
         self._lock = threading.RLock()
-        self._connections: dict[str, RelayConnectionState] = {}
+        self._connections: dict[str, RelayConnectionState] = (
+            _read_records_file(
+                self._records_path, allow_loopback_http=self._allow_loopback_http
+            )
+            if self._records_path is not None
+            else {}
+        )
         self._controller: RelayConnect | None = None
 
         if safe_writer is not None:
@@ -230,7 +474,7 @@ class RelayEngine(Engine, ControlEngine):
                 safe_writer=safe_writer,
                 oauth=oauth,
                 engine=self,
-                registry_fetch=registry_fetch,
+                records_path=self._records_path,
                 vendors_path=vendors_path,
                 extra_listed_vendors=extra_listed_vendors,
                 allow_loopback_http=self._allow_loopback_http,
@@ -245,6 +489,35 @@ class RelayEngine(Engine, ControlEngine):
     def catalog(self) -> _EngineCatalogView:
         return _EngineCatalogView(self)
 
+    @property
+    def records_path(self) -> Path | None:
+        return self._records_path
+
+    def configure_records_path(self, records_path: Path | str | None) -> None:
+        if records_path is None:
+            return
+        resolved = Path(records_path)
+        with self._lock:
+            if self._records_path is not None and self._records_path != resolved:
+                raise ValueError("conflicting records_path between RelayEngine and RelayConnect")
+            if self._records_path is None:
+                self._records_path = resolved
+                if not self._connections:
+                    self._connections = _read_records_file(
+                        resolved, allow_loopback_http=self._allow_loopback_http
+                    )
+
+    def _persist_locked(self) -> None:
+        if self._records_path is not None:
+            _write_records_file_atomic(self._records_path, self._connections)
+
+    def _slot_ready(self, conn: Connection) -> bool:
+        try:
+            info = self._safe.describe(conn.slot)
+            return bool(info.is_set and info.owner == conn.owner)
+        except Exception:
+            return False
+
     def attach_controller(self, controller: RelayConnect) -> None:
         with self._lock:
             self._controller = controller
@@ -255,11 +528,19 @@ class RelayEngine(Engine, ControlEngine):
         mcp_url: str,
         *,
         owner: str | None = None,
+        on_credential_read: Any = None,
     ) -> McpClient:
         """Build a remote `McpClient` bound strictly to `(slot, mcp_url, owner)`."""
+
+        def _cred() -> str:
+            val = self._oauth.credential_for_url(slot, mcp_url, owner=owner)
+            if on_credential_read is not None:
+                on_credential_read(val)
+            return val
+
         return McpClient(
             mcp_url,
-            credential=lambda: self._oauth.credential_for_url(slot, mcp_url, owner=owner),
+            credential=_cred,
             timeout=self._timeout,
             max_response_bytes=self._max_response_bytes,
             max_pages=self._max_pages,
@@ -268,17 +549,41 @@ class RelayEngine(Engine, ControlEngine):
             resolver=self._resolver,
         )
 
+    def has_connection_or_slot(self, name: str, slot: str) -> bool:
+        with self._lock:
+            if name in self._connections:
+                return True
+            return any(st.connection.slot == slot for st in self._connections.values())
+
+    def is_slot_in_use(self, slot: str) -> bool:
+        with self._lock:
+            return any(st.connection.slot == slot for st in self._connections.values())
+
     def register_connection(self, state: RelayConnectionState) -> None:
+        """Register a new connection, refusing duplicates (H2) and persisting records (M9)."""
         if not isinstance(state, RelayConnectionState):
             raise TypeError("state must be a RelayConnectionState")
         if state.connection.connector != "relay":
             raise ValueError("relay connections must have connector='relay'")
         with self._lock:
+            if state.connection.name in self._connections or any(
+                existing.connection.slot == state.connection.slot
+                for existing in self._connections.values()
+            ):
+                raise ValueError("connection already exists")
             self._connections[state.connection.name] = state
+            try:
+                self._persist_locked()
+            except Exception:
+                self._connections.pop(state.connection.name, None)
+                raise
 
     def remove_connection(self, name: str) -> RelayConnectionState | None:
         with self._lock:
-            return self._connections.pop(name, None)
+            removed = self._connections.pop(name, None)
+            if removed is not None:
+                self._persist_locked()
+            return removed
 
     def get_connection(self, name: str) -> RelayConnectionState | None:
         with self._lock:
@@ -289,6 +594,9 @@ class RelayEngine(Engine, ControlEngine):
             states = list(self._connections.values())
         merged: dict[str, RelayToolRecord] = {}
         for st in states:
+            # M9: A record whose slot is empty offers nothing.
+            if not self._slot_ready(st.connection):
+                continue
             for op_name, rec in st.catalog.offered_operations().items():
                 if rec.is_offered and not rec.operation.effect:
                     merged[op_name] = rec
@@ -302,44 +610,71 @@ class RelayEngine(Engine, ControlEngine):
         *,
         owner: str | None = None,
     ) -> Any:
-        """Run `action(client)`, refreshing `(slot, owner)` at most once on expiry or 401."""
-        refreshed = False
-        if self._oauth.is_expired(slot, owner=owner):
-            self._oauth.refresh(slot, expected_resource=mcp_url, owner=owner)
-            refreshed = True
+        """Run `action(client)`, coordinating per-slot single-flight refresh (M8)."""
+        refreshed = self._oauth.refresh_if_expired(
+            slot,
+            expected_resource=mcp_url,
+            owner=owner,
+        )
 
-        client = self.make_client(slot, mcp_url, owner=owner)
+        last_used: list[str | None] = [None]
+        client = self.make_client(
+            slot,
+            mcp_url,
+            owner=owner,
+            on_credential_read=lambda v: last_used.__setitem__(0, v),
+        )
         try:
             return action(client)
         except AuthRequiredError:
             if refreshed:
                 raise
-            self._oauth.refresh(slot, expected_resource=mcp_url, owner=owner)
+            self._oauth.refresh(
+                slot,
+                expected_resource=mcp_url,
+                owner=owner,
+                failed_access=last_used[0],
+            )
             retry_client = self.make_client(slot, mcp_url, owner=owner)
             return action(retry_client)
 
     def relist_connection(self, name: str) -> list[ChangeNote]:
+        """Re-list tools; on any failure, hold every tool until a relist succeeds (M5)."""
         state = self.get_connection(name)
         if state is None:
             raise KeyError("unknown connection")
-        tools = self.call_with_single_refresh(
-            state.connection.slot,
-            state.vendor.mcp_url,
-            lambda client: client.list_tools(),
-            owner=state.connection.owner,
-        )
-        with self._lock:
-            current = self._connections.get(name)
-            if current is None:
-                raise KeyError("unknown connection")
-            return current.catalog.relist(tools)
+        try:
+            tools = self.call_with_single_refresh(
+                state.connection.slot,
+                state.vendor.mcp_url,
+                lambda client: client.list_tools(),
+                owner=state.connection.owner,
+            )
+            with self._lock:
+                current = self._connections.get(name)
+                if current is None:
+                    raise KeyError("unknown connection")
+                notes = current.catalog.relist(tools)
+                self._persist_locked()
+                return notes
+        except KeyError:
+            raise
+        except Exception:
+            with self._lock:
+                current = self._connections.get(name)
+                if current is not None:
+                    current.catalog.mark_relist_failed()
+                    self._persist_locked()
+            raise
 
     def approve_tool_change(self, name: str, tool: str) -> RelayToolRecord:
         with self._lock:
             state = self._connections.get(name)
             if state is None:
                 raise KeyError("unknown connection")
-            return state.catalog.approve_change(tool)
+            rec = state.catalog.approve_change(tool)
+            self._persist_locked()
+            return rec
 
     def describe(self) -> dict[str, Any]:
         """Return connection descriptions in the broker shape; never reads credentials."""
@@ -348,13 +683,14 @@ class RelayEngine(Engine, ControlEngine):
 
         connections_out: list[dict[str, Any]] = []
         for _, state in items:
-            try:
-                slot_info = self._safe.describe(state.connection.slot)
-                slot_set = bool(slot_info.is_set and slot_info.owner == state.connection.owner)
-            except Exception:
-                slot_set = False
+            slot_set = self._slot_ready(state.connection)
             with self._lock:
-                ops = [rec.mcp_schema() for rec in state.catalog.offered_records()]
+                # M9: A record whose slot is empty offers nothing.
+                ops = (
+                    [rec.mcp_schema() for rec in state.catalog.offered_records()]
+                    if slot_set
+                    else []
+                )
                 held = [
                     {"tool": h.tool, "reason": h.reason}
                     for h in state.catalog.held_tools()
@@ -379,9 +715,9 @@ class RelayEngine(Engine, ControlEngine):
         person: str | None,
         params: dict[str, Any],
     ) -> BrokerReply:
-        """Handle one front-verified control action (F-03). Never raises or returns secrets."""
+        """Handle one front-verified control action. Never raises or returns secrets."""
         try:
-            from .connect import ConnectError, VendorNotFoundError
+            from .connect import ConnectError, VendorNotFoundError, slot_for_connection
 
             if not isinstance(action, str) or action not in CONTROL_ACTIONS:
                 return BrokerReply.denied()
@@ -415,20 +751,23 @@ class RelayEngine(Engine, ControlEngine):
                     return BrokerReply.invalid()
                 return BrokerReply(ok=True, result=doc)
 
+            # M4: `person=None` is refused for every action except `client_metadata`.
+            if person is None:
+                return BrokerReply.denied()
+
             with self._lock:
                 controller = self._controller
             if controller is None:
                 return BrokerReply.unavailable(reason="broker_fault")
 
             if action == "begin_connect":
-                if person is None:
-                    return BrokerReply.denied()
                 if set(params) - {
                     "target",
                     "vendor_or_url",
                     "vendor",
                     "name",
                     "private",
+                    "admin",
                 }:
                     return BrokerReply.invalid()
                 provided_targets = [
@@ -447,23 +786,33 @@ class RelayEngine(Engine, ControlEngine):
                 private = params.get("private", False)
                 if not isinstance(private, bool):
                     return BrokerReply.invalid()
-                if isinstance(name, str):
-                    existing = self.get_connection(name)
-                    if (
-                        existing is not None
-                        and existing.connection.owner is not None
-                        and existing.connection.owner != person
-                    ):
-                        return BrokerReply.denied()
+                if "admin" in params and not isinstance(params["admin"], bool):
+                    return BrokerReply.invalid()
+                is_admin = params.get("admin") is True
+                # Ruling 2: Shared connections require `params.get("admin") is True`
+                # and a name passing `valid_shared_name`.
+                if not private and not is_admin:
+                    return BrokerReply.denied()
+
                 try:
                     start = controller.begin_connect(
-                        person, target, name=name, private=private
+                        person,
+                        target,
+                        name=name,
+                        private=private,
+                        admin=is_admin,
                     )
+                except Denied:
+                    return BrokerReply.denied()
                 except (VendorNotFoundError, AddressError, ValueError, TypeError):
                     return BrokerReply.invalid()
                 except ConnectError:
                     return BrokerReply.denied()
-                except (OAuthError, McpError, Unavailable):
+                except OAuthError as exc:
+                    if exc.reason in ("connection_pending", "too_many_pending_for_person"):
+                        return BrokerReply.denied()
+                    return BrokerReply.unavailable()
+                except (McpError, Unavailable):
                     return BrokerReply.unavailable()
                 return BrokerReply(
                     ok=True,
@@ -507,6 +856,7 @@ class RelayEngine(Engine, ControlEngine):
                         "unknown_or_used_state",
                         "expired_state",
                         "callback_issuer_mismatch",
+                        "callback_issuer_missing",
                     ):
                         return BrokerReply.denied()
                     if exc.reason in ("invalid_state", "invalid_code"):
@@ -535,8 +885,16 @@ class RelayEngine(Engine, ControlEngine):
                     },
                 )
 
+            if "admin" in params and not isinstance(params["admin"], bool):
+                return BrokerReply.invalid()
+            is_admin = params.get("admin") is True
+
             if action == "relist":
-                if not set(params) or set(params) - {"name", "connection"}:
+                if not (set(params) - {"admin"}) or set(params) - {
+                    "name",
+                    "connection",
+                    "admin",
+                }:
                     return BrokerReply.invalid()
                 name = params.get("name", params.get("connection"))
                 if not valid_connection_name(name):
@@ -545,10 +903,10 @@ class RelayEngine(Engine, ControlEngine):
                 conn_state = self.get_connection(name)
                 if conn_state is None:
                     return BrokerReply.denied()
-                if (
-                    conn_state.connection.owner is not None
-                    and person != conn_state.connection.owner
-                ):
+                if conn_state.connection.owner is not None:
+                    if person != conn_state.connection.owner:
+                        return BrokerReply.denied()
+                elif not is_admin:
                     return BrokerReply.denied()
                 try:
                     notes = controller.relist(name)
@@ -575,7 +933,10 @@ class RelayEngine(Engine, ControlEngine):
                 )
 
             if action == "approve_change":
-                if set(params) - {"name", "connection", "tool"} or "tool" not in params:
+                if (
+                    set(params) - {"name", "connection", "tool", "admin"}
+                    or "tool" not in params
+                ):
                     return BrokerReply.invalid()
                 name = params.get("name", params.get("connection"))
                 tool = params.get("tool")
@@ -589,10 +950,10 @@ class RelayEngine(Engine, ControlEngine):
                 conn_state = self.get_connection(name)
                 if conn_state is None:
                     return BrokerReply.denied()
-                if (
-                    conn_state.connection.owner is not None
-                    and person != conn_state.connection.owner
-                ):
+                if conn_state.connection.owner is not None:
+                    if person != conn_state.connection.owner:
+                        return BrokerReply.denied()
+                elif not is_admin:
                     return BrokerReply.denied()
                 try:
                     rec = controller.approve_change(name, tool)
@@ -609,20 +970,36 @@ class RelayEngine(Engine, ControlEngine):
                 )
 
             # action == "disconnect"
-            if not set(params) or set(params) - {"name", "connection"}:
+            if not (set(params) - {"admin"}) or set(params) - {
+                "name",
+                "connection",
+                "admin",
+            }:
                 return BrokerReply.invalid()
             name = params.get("name", params.get("connection"))
             if not valid_connection_name(name):
                 return BrokerReply.invalid()
             assert isinstance(name, str)
             conn_state = self.get_connection(name)
-            if conn_state is None:
-                return BrokerReply.denied()
-            if (
-                conn_state.connection.owner is not None
-                and person != conn_state.connection.owner
-            ):
-                return BrokerReply.denied()
+            if conn_state is not None:
+                if conn_state.connection.owner is not None:
+                    if person != conn_state.connection.owner:
+                        return BrokerReply.denied()
+                elif not is_admin:
+                    return BrokerReply.denied()
+            else:
+                # M9: Allow removing an orphan safe slot with no live connection record,
+                # enforcing the exact same owner / shared-admin authorization rule.
+                orphan_slot = slot_for_connection(name)
+                slot_info = self._safe.describe(orphan_slot)
+                if not slot_info.is_set:
+                    return BrokerReply.denied()
+                if is_private_id(name) or slot_info.owner is not None:
+                    if not belongs_to(name, person) or slot_info.owner != person:
+                        return BrokerReply.denied()
+                elif not is_admin:
+                    return BrokerReply.denied()
+
             try:
                 controller.disconnect(name)
             except KeyError:
@@ -652,12 +1029,13 @@ class RelayEngine(Engine, ControlEngine):
                     return BrokerReply.denied()
                 if not rec.is_offered or not rec.pin_matches or rec.operation.effect:
                     return BrokerReply.denied()
-                slot = state.connection.slot
-                owner = state.connection.owner
+                conn = state.connection
+                slot = conn.slot
+                owner = conn.owner
                 mcp_url = state.vendor.mcp_url
 
-            slot_state = self._safe.describe(slot)
-            if slot_state.is_set and slot_state.owner != owner:
+            # M9 / F-07: Empty or owner-mismatched slot offers nothing and is denied.
+            if not self._slot_ready(conn):
                 return BrokerReply.denied()
 
             try:

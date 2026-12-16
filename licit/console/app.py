@@ -8,9 +8,13 @@ query strings.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import http.client
+import ipaddress
 import json
 import mimetypes
+import os
 import re
 import sqlite3
 import sys
@@ -24,7 +28,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from connectors.base import Grant
 
-from .. import devices, ports
+from .. import devices, ports, wire
 from ..store import LicitStore, valid_caller_name
 from . import auth, mailer, proxy
 from .db import ConsoleDB
@@ -44,6 +48,30 @@ SECURITY_HEADERS = (
     ("Referrer-Policy", "no-referrer"),
 )
 PLACEHOLDER = b"<!doctype html><title>Licit</title><p>The Licit console pages are not installed yet.</p>\n"
+REQUEST_TIMEOUT_S = 30
+# Password hashing (scrypt, about 16 MiB each) runs at most this many at once.
+SCRYPT_SLOTS = 4
+SCRYPT_WAIT_S = 10
+# Wrong guesses before a lockout (which then grows: `ConsoleDB.guess_failed`).
+EMAIL_GUESS_LIMIT = 5
+ADDRESS_GUESS_LIMIT = 20
+TOO_MANY = ("too_many_tries", "Too many tries. Wait a few minutes and try again.")
+
+
+class UnsafeConsole(RuntimeError):
+    """The console could read something only the broker or the relay may read."""
+
+
+def console_isolation_check(cfg) -> None:
+    """In aws mode, refuse to start if this user can read a safe's key or its folder."""
+    if cfg.mode != "aws":
+        return
+    for name in ("broker_key_file", "relay_key_file"):
+        if os.access(getattr(cfg, name), os.R_OK):
+            raise UnsafeConsole(f"the console can read {name}; run it as another user")
+    for name in ("broker_data", "relay_data"):
+        if os.access(getattr(cfg, name), os.R_OK | os.X_OK):
+            raise UnsafeConsole(f"the console can open {name}; run it as another user")
 
 
 class ApiError(Exception):
@@ -69,6 +97,7 @@ class Console:
 
     def __init__(self, cfg, *, static_dir: Path | None = None,
                  clock: Callable[[], float] = time.time, send_mail=None) -> None:
+        console_isolation_check(cfg)
         self.cfg = cfg
         self.clock = clock
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
@@ -77,7 +106,27 @@ class Console:
         self._store: LicitStore | None = None
         self._store_lock = threading.Lock()
         self.join_lock = threading.Lock()
-        self.secure = cfg.public_origin.startswith("https://")
+        # Secure cookies whenever browsers reach us over https, and always on aws.
+        self.secure = cfg.mode == "aws" or cfg.public_origin.startswith("https://")
+        self._scrypt = threading.BoundedSemaphore(SCRYPT_SLOTS)
+
+    @contextlib.contextmanager
+    def scrypt_slot(self):
+        """Hold one of the few password-hashing slots, or answer 429 if they stay busy."""
+        if not self._scrypt.acquire(timeout=SCRYPT_WAIT_S):
+            raise ApiError(429, "busy", "Licit is busy. Try again in a moment.")
+        try:
+            yield
+        finally:
+            self._scrypt.release()
+
+    def person_active(self, person: str) -> bool:
+        """True when `person` exists and is not stopped. Fails closed."""
+        try:
+            people = self.store().list_people()
+        except ApiError:
+            return False
+        return any(p["name"] == person and p["active"] for p in people)
 
     @property
     def front_db(self) -> Path:
@@ -119,6 +168,7 @@ class Console:
 class Handler(BaseHTTPRequestHandler):
     server_version = "licit-console"
     sys_version = ""
+    timeout = REQUEST_TIMEOUT_S  # a client that stops sending can't hold a thread forever
 
     @property
     def console(self) -> Console:
@@ -244,6 +294,10 @@ class Handler(BaseHTTPRequestHandler):
                 ctype = v
             elif k.lower() != "cache-control":
                 extra.append((k, v))
+        have = {k.lower() for k, _ in extra}
+        for k, v in SECURITY_HEADERS + (("Content-Security-Policy", CSP),):
+            if k.lower() not in have:
+                extra.append((k, v))
         self._send(status, data, ctype, extra, security=False)
 
     def _install_sh(self) -> None:
@@ -283,13 +337,55 @@ class Handler(BaseHTTPRequestHandler):
         if found is None:
             return None
         user, csrf = found
+        if not self.console.person_active(user["person"]):
+            # A stopped person is signed out at once, on every page and API call.
+            self.console.db.end_session(token)
+            return None
         return user, csrf, token
+
+    def client_ip(self) -> str:
+        """The address to count wrong guesses against.
+
+        In aws mode the console sits behind API Gateway, which appends the caller's
+        address to `X-Forwarded-For`. We trust only the last entry (the one the gateway
+        added; anything before it came from the caller) and only after the edge secret
+        matched. In dev mode, and when that header is missing, we use the socket peer.
+        """
+        if self.console.cfg.mode == "aws":
+            values = self.headers.get_all("x-forwarded-for") or []
+            if values:
+                last = values[-1].split(",")[-1].strip()
+                try:
+                    return str(ipaddress.ip_address(last))
+                except ValueError:
+                    pass
+        return str(self.client_address[0])
+
+    def _check_same_origin(self) -> None:
+        """Refuse a state-changing request that a browser sent from another site."""
+        site = (self.headers.get("sec-fetch-site") or "").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            raise ApiError(403, "cross_site", "That request came from another site.")
+        origin = self.headers.get("origin")
+        if origin is not None:
+            try:
+                ok = wire.normalize_origin(origin) == wire.normalize_origin(self.console.cfg.public_origin)
+            except ValueError:
+                ok = False
+            if not ok:
+                raise ApiError(403, "cross_site", "That request came from another site.")
 
     def _api(self, method: str, path: str, query: dict) -> None:
         body: dict = {}
-        if method in ("POST", "PUT", "DELETE"):
+        if method in ("POST", "PUT", "DELETE", "PATCH"):
+            self._check_same_origin()
             raw = self._read_body()
             if raw:
+                # A JSON body must say so. A plain form (text/plain) from another site can
+                # be posted without a preflight; this refuses it (login CSRF).
+                ctype = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    raise ApiError(415, "bad_content_type", "Send JSON with Content-Type: application/json.")
                 try:
                     body = json.loads(raw.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
@@ -300,6 +396,19 @@ class Handler(BaseHTTPRequestHandler):
         api = Api(self, self.console, method, parts, query, body)
         status, obj, headers = api.run()
         self._json(status, obj, headers)
+
+
+def _authorize_url_ok(url: str) -> bool:
+    """An https vendor page, or loopback http (dev only). Checks the host, not a prefix."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.username or parts.password or not parts.hostname:
+        return False
+    if parts.scheme == "https":
+        return True
+    return parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1")
 
 
 def _content_type(p: Path) -> str:
@@ -317,7 +426,12 @@ def _content_type(p: Path) -> str:
 
 # ---------------------------------------------------------------- the API routes
 
-NO_CSRF = {("claim",), ("login",), ("invites", "accept")}
+NO_CSRF = {("claim",), ("login",), ("invites", "accept"), ("invites", "check")}
+
+
+def _guess_key(kind: str, value: str) -> str:
+    # Stored hashed: someone may type a password into the email box.
+    return kind + ":" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class Api:
@@ -378,6 +492,17 @@ class Api:
         if len(p) > auth.MAX_PASSWORD:
             raise ApiError(400, "bad_password", "That password is too long.")
         return p
+
+    def _addr_key(self) -> str:
+        return _guess_key("addr", self.h.client_ip())
+
+    def refuse_if_locked(self, *keys: str) -> None:
+        if any(self.db.guess_locked(k) > 0 for k in keys):
+            raise ApiError(429, *TOO_MANY)
+
+    def wrong_guess(self, *keys_and_limits: tuple[str, int]) -> None:
+        for key, limit in keys_and_limits:
+            self.db.guess_failed(key, limit)
 
     def start_session(self, user_id: int) -> None:
         token, _ = self.db.new_session(user_id)
@@ -447,7 +572,7 @@ class Api:
             route = self.people
         elif m == "POST" and p == ["invites"]:
             route = self.invite
-        elif m == "GET" and p == ["invites", "check"]:
+        elif m == "POST" and p == ["invites", "check"]:
             route = self.invite_check
         elif m == "POST" and p == ["invites", "accept"]:
             route = self.invite_accept
@@ -484,15 +609,18 @@ class Api:
                 "org_set": self.db.org()["mode"] is not None}
 
     def claim(self) -> dict:
+        addr = self._addr_key()
+        self.refuse_if_locked(addr)
         token = self.body.get("token")
         expected = self.cfg.owner_token_sha256
         if (not isinstance(token, str) or not token or len(token) > 512 or not expected
                 or not auth.same(auth.sha256_hex(token), expected.lower())):
+            self.wrong_guess((addr, ADDRESS_GUESS_LIMIT))
             raise ApiError(403, "bad_token", "This owner link is not valid.")
         email = self.email()
         name = self.s("name", max_len=120)
         password = self.password()
-        with self.c.join_lock:
+        with self.c.join_lock, self.c.scrypt_slot():
             if self.db.user_count() > 0:
                 raise ApiError(409, "already_claimed", "This Licit already has an owner. Sign in instead.")
             user_id = self.create_user(email=email, name=name, role="founder", password=password)
@@ -504,12 +632,24 @@ class Api:
         password = self.body.get("password")
         if not isinstance(email, str) or not isinstance(password, str) or len(password) > auth.MAX_PASSWORD:
             raise ApiError(400, "bad_request", "Enter your email and password.")
-        user = self.db.user_by_email(email.strip().lower())
-        if user is None:
-            auth.hash_password(password)  # same time either way
-            raise ApiError(401, "bad_login", "That email and password do not match.")
-        if not auth.verify_password(password, user["pw_salt"], user["pw_hash"]):
-            raise ApiError(401, "bad_login", "That email and password do not match.")
+        email = email.strip().lower()
+        ekey, akey = _guess_key("email", email), self._addr_key()
+        # Checked before any hashing, so a locked-out guesser costs almost nothing.
+        self.refuse_if_locked(ekey, akey)
+        bad = ApiError(401, "bad_login", "That email and password do not match.")
+        with self.c.scrypt_slot():
+            user = self.db.user_by_email(email)
+            if user is None:
+                auth.hash_password(password)  # same time either way
+                ok = False
+            else:
+                ok = auth.verify_password(password, user["pw_salt"], user["pw_hash"])
+        if not ok:
+            self.wrong_guess((ekey, EMAIL_GUESS_LIMIT), (akey, ADDRESS_GUESS_LIMIT))
+            raise bad
+        if not self.c.person_active(user["person"]):
+            raise ApiError(403, "account_stopped", "This account is stopped. Ask your founder or an admin.")
+        self.db.guess_clear(ekey)
         self.db.prune_sessions()
         self.start_session(int(user["id"]))
         return {"ok": True}
@@ -540,7 +680,7 @@ class Api:
     # ------------------------------------------------------------ people and invites
 
     def people(self) -> dict:
-        self.need_user()
+        self.need_staff()
         store = self.c.store()
         active = {p["name"]: p["active"] for p in store.list_people()}
         counts: dict[str, int] = {}
@@ -552,10 +692,8 @@ class Api:
              "agents": counts.get(u["person"], 0)}
             for u in self.db.users()
         ]
-        invites = []
-        if self.is_staff():
-            invites = [{"id": i["id"], "email": i["email"], "created": _iso(i["created"]),
-                        "accepted": bool(i["accepted"])} for i in self.db.invites()]
+        invites = [{"id": i["id"], "email": i["email"], "created": _iso(i["created"]),
+                    "accepted": bool(i["accepted"])} for i in self.db.invites()]
         return {"people": people, "invites": invites}
 
     def invite(self) -> dict:
@@ -577,26 +715,30 @@ class Api:
             emailed = False
         return {"invite_url": url, "emailed": emailed}
 
-    def _query_token(self) -> str:
-        vals = self.query.get("token") or [""]
-        return vals[0]
-
     def invite_check(self) -> dict:
-        token = self._query_token()
-        inv = self.db.invite_by_token(token) if token and len(token) <= 512 else None
+        # POST with the token in the body, so it never sits in a URL that a proxy logs.
+        addr = self._addr_key()
+        self.refuse_if_locked(addr)
+        token = self.body.get("token")
+        ok = isinstance(token, str) and 0 < len(token) <= 512
+        inv = self.db.invite_by_token(token) if ok else None
         if inv is None:
+            self.wrong_guess((addr, ADDRESS_GUESS_LIMIT))
             return {"valid": False, "email": None, "org": None}
         return {"valid": True, "email": inv["email"], "org": self.db.org()["name"]}
 
     def invite_accept(self) -> dict:
+        addr = self._addr_key()
+        self.refuse_if_locked(addr)
         token = self.body.get("token")
         if not isinstance(token, str) or not token or len(token) > 512:
             raise ApiError(400, "bad_token", "This invite link is not valid.")
         name = self.s("name", max_len=120)
         password = self.password()
-        with self.c.join_lock:
+        with self.c.join_lock, self.c.scrypt_slot():
             inv = self.db.invite_by_token(token)
             if inv is None:
+                self.wrong_guess((addr, ADDRESS_GUESS_LIMIT))
                 raise ApiError(404, "bad_invite", "This invite link is not valid or has been used.")
             if self.db.user_by_email(inv["email"]) is not None:
                 raise ApiError(409, "already_member", "You already have an account. Sign in instead.")
@@ -606,11 +748,19 @@ class Api:
         return {"ok": True}
 
     def person_gate(self, person: str, action: str) -> dict:
-        self.need_staff()
+        u = self.need_staff()
         if not ports.valid_person(person) or not self.c.store().has_person(person):
             raise ApiError(404, "not_found", "That person was not found.")
         if action == "stop":
+            if person == u["person"]:
+                raise ApiError(400, "not_yourself", "You can't stop yourself.")
+            target = self.db.user_by_person(person)
+            if target is not None and target["role"] == "founder":
+                raise ApiError(403, "not_allowed", "The founder can't be stopped.")
             self.c.store().stop_person(person)
+            # Stopping signs them out everywhere: no session survives, and sign-in is refused
+            # (`login`, `Handler._session`) until someone lifts the stop.
+            self.db.end_sessions_for_person(person)
         else:
             self.c.store().lift_person(person)
         return {"ok": True}
@@ -628,17 +778,36 @@ class Api:
                 out[s["name"]] = s.get("set") is True
         return out
 
-    def _known_tool(self, name: str) -> dict | None:
-        """Return `{"name","connector","owner","kind"}` for a tool this user may see."""
+    # A private tool's real name is the name its owner chose plus their tag
+    # (`ports.private_connection_id`), so two people can each have a private `github` and
+    # nobody learns that someone else's exists. Its owner sees the plain name; `id` is the
+    # real name, which agents type and the API paths below take.
+
+    def _display(self, real: str) -> str:
+        me = self.user["person"]
+        if ports.belongs_to(real, me):
+            return real[: -len("x" + ports.owner_tag(me))]
+        return real
+
+    def _visible_tool(self, real: str) -> dict | None:
         me = self.user["person"]
         for c in self.c.store().connections_visible_to(me):
-            if c["name"] == name:
-                return {"name": name, "connector": c["connector"], "owner": c["owner"],
+            if c["name"] == real:
+                return {"id": real, "connector": c["connector"], "owner": c["owner"],
                         "kind": "mcp" if c["engine"] == "relay" else "connector"}
-        t = self.db.tool(name)
+        t = self.db.tool(real)
         if t is not None and (t["owner"] is None or t["owner"] == me):
-            return {"name": name, "connector": t["connector"], "owner": t["owner"], "kind": "connector"}
+            return {"id": real, "connector": t["connector"], "owner": t["owner"], "kind": "connector"}
         return None
+
+    def _known_tool(self, name: str) -> dict | None:
+        """The tool this user may see under `name` (its real name, or their own plain name)."""
+        if not ports.valid_connection_name(name):
+            return None
+        found = self._visible_tool(name)
+        if found is None and len(name) <= ports.PRIVATE_BASE_MAX:
+            found = self._visible_tool(ports.private_connection_id(name, self.user["person"]))
+        return found
 
     def _may_manage(self, tool: dict) -> bool:
         if tool["owner"] is not None:
@@ -654,24 +823,24 @@ class Api:
         if self.is_staff():
             conns += store.admin_connections_summary()["connections"]
         for c in conns:
-            rows[c["name"]] = {"name": c["name"],
-                               "kind": "mcp" if c["engine"] == "relay" else "connector",
+            rows[c["name"]] = {"kind": "mcp" if c["engine"] == "relay" else "connector",
                                "connector": c["connector"], "owner": c["owner"],
                                "slot_set": c["slot_set"], "commands": len(c["operations"])}
         for t in self.db.tools():
             if t["name"] in rows or (t["owner"] is not None and t["owner"] != me):
                 continue
-            rows[t["name"]] = {"name": t["name"], "kind": "connector", "connector": t["connector"],
+            rows[t["name"]] = {"kind": "connector", "connector": t["connector"],
                                "owner": t["owner"], "slot_set": False, "commands": 0}
         slots = self._slots()
         tools = []
-        for name in sorted(rows):
-            r = rows[name]
-            key_set = slots.get(name, r["slot_set"]) if slots is not None else r["slot_set"]
-            tools.append({"name": name, "kind": r["kind"], "connector": r["connector"],
+        for real in sorted(rows, key=lambda n: (self._display(n), n)):
+            r = rows[real]
+            key_set = slots.get(real, r["slot_set"]) if slots is not None else r["slot_set"]
+            tools.append({"name": self._display(real), "id": real, "kind": r["kind"],
+                          "connector": r["connector"],
                           "scope": "private" if r["owner"] else "shared", "owner": r["owner"],
                           "key_set": bool(key_set), "commands": r["commands"], "held": 0,
-                          "granted": store.grant(me, name) is not None})
+                          "granted": store.grant(me, real) is not None})
         available = [{"connector": k, "label": v, "needs": "key"} for k, v in CONNECTORS.items()]
         available.append({"connector": "mcp", "label": "Another MCP server", "needs": "oauth"})
         return {"tools": tools, "available": available}
@@ -689,24 +858,44 @@ class Api:
             raise ApiError(400, "bad_scope", "Choose shared or private.")
         if scope == "shared" and not self.is_staff():
             raise ApiError(403, "not_allowed", "Only the founder or an admin can add a shared tool.")
+        if scope == "private":
+            if len(name) > ports.PRIVATE_BASE_MAX:
+                raise ApiError(400, "bad_name",
+                               f"Use at most {ports.PRIVATE_BASE_MAX} characters for a private tool's name.")
+            owner: str | None = u["person"]
+            real = ports.private_connection_id(name, owner)
+        else:
+            if not ports.valid_shared_name(name):
+                raise ApiError(400, "bad_name", "That name is kept for private tools. Choose another.")
+            owner = None
+            real = name
         workspace = self.s("workspace", max_len=200)
         resources = self.body.get("resources")
         if (not isinstance(resources, list) or not resources or len(resources) > 100
                 or not all(isinstance(r, str) and r.strip() and len(r) <= 200 for r in resources)):
             raise ApiError(400, "bad_resources", "List at least one repository or team.")
-        resources = sorted({r.strip() for r in resources})
+        resources = [r.strip() for r in resources]
+        if connector == "github":
+            # GitHub limits are `owner/repo`; a bare repo name means one in the workspace.
+            resources = [r if "/" in r else f"{workspace}/{r}" for r in resources]
+        resources = sorted(set(resources))
         store = self.c.store()
-        if self.db.tool(name) is not None or store.engine_for_connection(name) is not None:
-            raise ApiError(409, "name_taken", "A tool with that name already exists.")
-        owner = u["person"] if scope == "private" else None
-        self.intake("POST", "/connections", {"name": name, "connector": connector, "owner": owner, "scope": scope})
-        self.db.add_tool(name=name, connector=connector, scope=scope, owner=owner,
+        # Only this person's own private names (or the shared names) can collide here,
+        # so "taken" never tells anyone about someone else's private tool.
+        if self.db.tool(real) is not None or store.engine_for_connection(real) is not None:
+            raise ApiError(409, "name_taken", "You already have a tool with that name.")
+        # The workspace and resources go to the broker as the tool's ceiling: the broker
+        # refuses any grant outside them, whatever the front signs.
+        self.intake("POST", "/connections", {"name": real, "connector": connector, "owner": owner,
+                                              "scope": scope, "workspace": workspace,
+                                              "resources": resources})
+        self.db.add_tool(name=real, connector=connector, scope=scope, owner=owner,
                          workspace=workspace, resources=resources)
         targets = [owner] if owner else [p["name"] for p in store.list_people()]
         for person in targets:
-            store.set_grant(person, name, Grant(principal=person, provider=name, workspace=workspace,
+            store.set_grant(person, real, Grant(principal=person, provider=real, workspace=workspace,
                                                 resources=frozenset(resources)))
-        return {"ok": True}
+        return {"ok": True, "name": name, "id": real}
 
     def tool_key(self, name: str) -> dict:
         self.need_user()
@@ -715,10 +904,12 @@ class Api:
             raise ApiError(404, "not_found", "That tool was not found.")
         if not self._may_manage(tool):
             raise ApiError(403, "not_allowed", "Only the founder or an admin can set this key.")
+        if tool["kind"] != "connector":
+            raise ApiError(409, "no_key", "This tool signs in on the vendor's page. It has no key to paste.")
         value = self.body.get("value")
         if not isinstance(value, str) or not value.strip() or len(value) > MAX_KEY_VALUE:
             raise ApiError(400, "bad_value", "Paste the key.")
-        self.intake("PUT", mailer.slot_path(name), {"value": value.strip(), "owner": tool["owner"]})
+        self.intake("PUT", mailer.slot_path(tool["id"]), {"value": value.strip(), "owner": tool["owner"]})
         return {"ok": True}
 
     def tool_delete(self, name: str) -> dict:
@@ -728,27 +919,28 @@ class Api:
             raise ApiError(404, "not_found", "That tool was not found.")
         if not self._may_manage(tool):
             raise ApiError(403, "not_allowed", "Only the founder or an admin can remove this tool.")
-        self.intake("DELETE", "/connections/" + quote(name, safe=""))
+        real = tool["id"]
+        if tool["kind"] == "mcp":
+            # A connected MCP server lives in the relay: disconnect it there (its token is
+            # deleted from the relay's safe), then take away every grant.
+            self._relay_disconnect(real)
+        else:
+            try:
+                self.intake("DELETE", "/connections/" + quote(real, safe=""))
+            except ApiError as exc:
+                if exc.status != 404:  # already gone from the broker: still revoke below
+                    raise
         store = self.c.store()
         for p in store.list_people():
             try:
-                store.revoke_grant(p["name"], name)
+                store.revoke_grant(p["name"], real)
             except Exception:
                 _log("grant revoke skipped")
-        self.db.delete_tool(name)
+        self.db.delete_tool(real)
         return {"ok": True}
 
-    def tool_connect(self) -> dict:
-        u = self.need_user()
-        target = self.s("target", max_len=500)
-        name = self.s("name", max_len=32)
-        if not ports.valid_connection_name(name):
-            raise ApiError(400, "bad_name", "Use a short lowercase name: letters and digits, starting with a letter.")
-        scope = self.body.get("scope", "private")
-        if scope not in ("shared", "private"):
-            raise ApiError(400, "bad_scope", "Choose shared or private.")
-        if scope == "shared" and not self.is_staff():
-            raise ApiError(403, "not_allowed", "Only the founder or an admin can add a shared tool.")
+    def _connect_routes(self, path: str, body: dict) -> tuple[int, dict]:
+        """POST to the front's loopback connect routes with the console token."""
         unavailable = ApiError(409, "relay_unavailable", "Connecting MCP servers is not turned on here yet.")
         if not self.cfg.relay_enabled:
             raise unavailable
@@ -756,11 +948,10 @@ class Api:
             token = Path(self.cfg.console_token_file).read_text(encoding="utf-8").strip()
         except OSError:
             raise unavailable from None
-        payload = json.dumps({"person": u["person"], "target": target, "name": name,
-                              "private": scope == "private"}).encode()
+        payload = json.dumps(body).encode()
         conn = http.client.HTTPConnection("127.0.0.1", self.cfg.oauth_port, timeout=10)
         try:
-            conn.request("POST", "/internal/connect", body=payload,
+            conn.request("POST", path, body=payload,
                          headers={"content-type": "application/json", "x-licit-console": token})
             resp = conn.getresponse()
             raw = resp.read(64 * 1024)
@@ -773,12 +964,44 @@ class Api:
             reply = json.loads(raw.decode("utf-8")) if raw else {}
         except (ValueError, UnicodeDecodeError):
             reply = {}
-        if not isinstance(reply, dict):
-            reply = {}
+        return status, reply if isinstance(reply, dict) else {}
+
+    def _relay_disconnect(self, real: str) -> None:
+        status, reply = self._connect_routes("/internal/disconnect", {
+            "person": self.user["person"], "name": real, "admin": self.is_staff()})
+        if 200 <= status < 300 and reply.get("ok") is True:
+            return
+        if reply.get("error") == "relay_unavailable" or status >= 500:
+            raise ApiError(409, "relay_unavailable", "The connector service is not answering. Try again soon.")
+        raise ApiError(404, "not_found", "That tool was not found.")
+
+    def tool_connect(self) -> dict:
+        u = self.need_user()
+        target = self.s("target", max_len=500)
+        name = self.s("name", max_len=32)
+        if not ports.valid_connection_name(name):
+            raise ApiError(400, "bad_name", "Use a short lowercase name: letters and digits, starting with a letter.")
+        scope = self.body.get("scope", "private")
+        if scope not in ("shared", "private"):
+            raise ApiError(400, "bad_scope", "Choose shared or private.")
+        if scope == "shared" and not self.is_staff():
+            raise ApiError(403, "not_allowed", "Only the founder or an admin can add a shared tool.")
+        if scope == "private" and len(name) > ports.PRIVATE_BASE_MAX:
+            raise ApiError(400, "bad_name",
+                           f"Use at most {ports.PRIVATE_BASE_MAX} characters for a private tool's name.")
+        if scope == "shared" and not ports.valid_shared_name(name):
+            raise ApiError(400, "bad_name", "That name is kept for private tools. Choose another.")
+        req_body: dict[str, Any] = {"person": u["person"], "target": target, "name": name,
+                                    "private": scope == "private"}
+        if scope == "shared" and self.is_staff():
+            req_body["admin"] = True
+        status, reply = self._connect_routes("/internal/connect", req_body)
         url = reply.get("authorize_url")
-        if 200 <= status < 300 and isinstance(url, str) and url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        if 200 <= status < 300 and isinstance(url, str) and _authorize_url_ok(url):
             return {"authorize_url": url}
         code = reply.get("error") if isinstance(reply.get("error"), str) else "connect_failed"
+        if code == "relay_unavailable":
+            raise ApiError(409, code, "Connecting MCP servers is not turned on here yet.")
         raise ApiError(400, code[:40], "That server could not be connected.")
 
     # ------------------------------------------------------------ agents
@@ -798,8 +1021,10 @@ class Api:
                    "created": _iso(created.get((c["person"], c["caller"]))),
                    "last_seen": _iso(seen.get((c["person"], c["caller"])))}
                   for c in callers]
-        pending = [{"label": p["label"], "created": _iso(p["created_at"]), "expires": _iso(p["expires_at"])}
-                   for p in store.list_pending_pairings(now=max(1, int(self.c.clock())))]
+        pending = []
+        if self.is_staff():  # labels of other people's waiting devices are not a member's business
+            pending = [{"label": p["label"], "created": _iso(p["created_at"]), "expires": _iso(p["expires_at"])}
+                       for p in store.list_pending_pairings(now=max(1, int(self.c.clock())))]
         return {"agents": agents, "pending": pending}
 
     def pair_approve(self) -> dict:
@@ -850,10 +1075,17 @@ class Api:
         ordered = [rows[k] for k in sorted(rows, reverse=True)[:limit]]
         items = []
         for r in ordered:
-            if r["connection"] and r["operation"]:
-                command = f"{r['connection']} {r['operation']}"
+            conn, op = r["connection"], r["operation"]
+            if conn and ports.belongs_to(conn, u["person"]):
+                # Your own private tool, under the plain name you chose.
+                shown = self._display(conn)
+                if op and op.startswith(conn + "_"):
+                    op = shown + op[len(conn):]
+                conn = shown
+            if conn and op:
+                command = f"{conn} {op}"
             else:
-                command = r["connection"] or r["method"]
+                command = conn or r["method"]
             outcome = r["outcome"] if not r["reason"] else f"{r['outcome']} ({r['reason']})"
             items.append({"time": _iso(r["time"]), "person": r["person"], "agent": r["caller"],
                           "command": command, "outcome": outcome})

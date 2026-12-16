@@ -7,12 +7,21 @@ import sys
 import threading
 
 from .. import v0config
-from .app import make_server
+from .app import UnsafeConsole, make_server
 
 
 def main() -> int:
-    cfg = v0config.load()
-    server = make_server(cfg)
+    try:
+        cfg = v0config.load()
+    except (OSError, ValueError) as exc:
+        print(f"licit-console: cannot load config ({type(exc).__name__}); set LICIT_CONFIG",
+              file=sys.stderr, flush=True)
+        return 2
+    try:
+        server = make_server(cfg)
+    except UnsafeConsole as exc:
+        print(f"licit-console: refusing to start: {exc}", file=sys.stderr, flush=True)
+        return 3
 
     def _stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()

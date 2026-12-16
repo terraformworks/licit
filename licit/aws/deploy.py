@@ -139,17 +139,29 @@ def template_body() -> str:
 
 # Plain words for each piece of the stack.
 _PIECES = {
+    "Network": "the private network",
+    "InternetGateway": "the private network",
+    "GatewayAttachment": "the private network",
+    "RouteTable": "the private network",
+    "InternetRoute": "the private network",
+    "SubnetA": "the private network",
+    "SubnetB": "the private network",
+    "SubnetARoutes": "the private network",
+    "SubnetBRoutes": "the private network",
     "ServerRole": "the server's permissions",
     "ServerProfile": "the server's permissions",
     "ServerSecurityGroup": "the firewall",
+    "LinkSecurityGroup": "the firewall",
+    "ServerIngressFromLink": "the firewall",
     "ServerLaunchTemplate": "the server settings",
     "Server": "the server",
-    "ServerAddress": "the server's fixed address",
+    "Namespace": "the private link",
+    "ConsoleService": "the private link",
+    "ConsoleInstance": "the private link",
+    "Link": "the private link",
     "Api": "the HTTPS address",
-    "RootIntegration": "the HTTPS address",
-    "ProxyIntegration": "the HTTPS address",
-    "RootRoute": "the HTTPS address",
-    "ProxyRoute": "the HTTPS address",
+    "ConsoleIntegration": "the HTTPS address",
+    "DefaultRoute": "the HTTPS address",
     "DefaultStage": "the HTTPS address",
 }
 
@@ -240,16 +252,22 @@ RESOURCES = [
     {"type": "One small server (EC2 t4g.small, arm64)",
      "why": "Runs Licit: the console, the front, the broker and the relay."},
     {"type": "A 20 GB encrypted disk", "why": "Holds the code, the safes and the activity log."},
-    {"type": "A fixed public address (Elastic IP)", "why": "So the HTTPS address always finds the server."},
+    {"type": "Its own private network (VPC, two subnets, internet gateway)",
+     "why": "Keeps Licit apart from anything else in your account. The server can reach out to download "
+            "its code and updates, but nothing on the internet can connect in to it."},
     {"type": "An HTTPS address (API Gateway)", "why": "Gives the console a secure web address without a domain."},
+    {"type": "A private link (API Gateway VPC link and Cloud Map)",
+     "why": "Carries requests from the HTTPS address to the server inside your private network. "
+            "That last hop is plain HTTP, but only inside your own network."},
     {"type": "The Licit code (public GitHub release)",
      "why": "The server downloads it and checks its fingerprint before installing. Nothing is uploaded from your computer."},
-    {"type": "A firewall rule (security group)", "why": "Lets in only the console's port. No SSH."},
+    {"type": "Firewall rules (security groups)",
+     "why": "The server takes connections only from the private link, on the console's port. No port is open to the internet. No SSH."},
     {"type": "A server role (IAM)", "why": "Lets you reach the server through Systems Manager for repair. Nothing else."},
 ]
 MONTHLY_USD = 20.0
-COST_NOTE = ("About $20 a month, an estimate: server about $15.50, fixed address about $3.65, "
-             "disk about $1.60, the rest pennies.")
+COST_NOTE = ("About $20 a month, an estimate: server about $15.50, its public address (for downloads only) "
+             "about $3.65, disk about $1.60, the private link about $0.10, the rest pennies.")
 
 
 def plan(profile: str, region: str, *, runner: Runner | None = None,

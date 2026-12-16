@@ -22,7 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from licit import devices, v0config
-from licit.console.app import Console, ConsoleServer
+from licit.console.app import Console, ConsoleServer, UnsafeConsole, _authorize_url_ok
+from licit.console.db import ConsoleDB
+from licit.ports import private_connection_id
 from licit.store import LicitStore
 
 OWNER_TOKEN = "fake-owner-token-for-tests"
@@ -274,9 +276,9 @@ class DevConsoleTests(ConsoleTest):
         self.assertTrue(reply["invite_url"].startswith(self.cfg.public_origin + "/#/join?token="))
         self.assertEqual(FakeIntake.sent_mail[0]["to"], "mem@example.test")
         token = reply["invite_url"].split("token=", 1)[1]
-        self.assertEqual(f.ok("GET", "/api/invites/check?token=" + token),
+        self.assertEqual(f.ok("POST", "/api/invites/check", {"token": token}),
                          {"valid": True, "email": "mem@example.test", "org": "Acme"})
-        self.assertFalse(f.ok("GET", "/api/invites/check?token=bogus")["valid"])
+        self.assertFalse(f.ok("POST", "/api/invites/check", {"token": "bogus"})["valid"])
         m = self.client()
         m.ok("POST", "/api/invites/accept", {"token": token, "name": "Mem", "password": "fake-password-2"})
         m.refresh_csrf()
@@ -309,7 +311,8 @@ class DevConsoleTests(ConsoleTest):
         f.ok("POST", "/api/tools", {"connector": "github", "name": "gh", "scope": "shared",
                                      "workspace": "acme", "resources": ["acme/app"]})
         self.assertEqual(FakeIntake.calls[-1], ("POST", "/connections",
-                                                {"name": "gh", "connector": "github", "owner": None, "scope": "shared"}))
+                                                {"name": "gh", "connector": "github", "owner": None, "scope": "shared",
+                                                 "workspace": "acme", "resources": ["acme/app"]}))
         self.assertIsNotNone(self.store.grant("mem", "gh"))
         self.assertIsNotNone(self.store.grant("founder-one", "gh"))
         self.assertEqual(m.req("POST", "/api/tools", {"connector": "github", "name": "gh2", "scope": "shared",
@@ -330,7 +333,7 @@ class DevConsoleTests(ConsoleTest):
         # member private tool, invisible to others
         m.ok("POST", "/api/tools", {"connector": "linear", "name": "mylin", "scope": "private",
                                      "workspace": "w", "resources": ["TEAM"]})
-        self.assertIsNotNone(self.store.grant("mem", "mylin"))
+        self.assertIsNotNone(self.store.grant("mem", private_connection_id("mylin", "mem")))
         self.assertNotIn("mylin", [t["name"] for t in f.ok("GET", "/api/tools")["tools"]])
         self.assertEqual(f.req("DELETE", "/api/tools/mylin")[0], 404)
         f.ok("DELETE", "/api/tools/gh")
@@ -392,6 +395,315 @@ class DevConsoleTests(ConsoleTest):
             self.assertIn(b" 413 ", s.recv(200))
 
 
+def _relay_description(name: str, owner: str | None) -> dict:
+    return {"connections": [{
+        "name": name, "connector": "relay", "owner": owner, "slot_set": True,
+        "operations": [{"name": f"{name}_search", "description": "Search.",
+                        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+                        "requires_any": None}]}]}
+
+
+class FakeConnectRoutes(BaseHTTPRequestHandler):
+    calls: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(n)) if n else None
+        ok = self.headers.get("x-licit-console") == CONSOLE_TOKEN
+        FakeConnectRoutes.calls.append((self.path, body))
+        data = json.dumps({"ok": True} if ok else {"error": "forbidden"}).encode()
+        self.send_response(200 if ok else 403)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class SecurityFixTests(ConsoleTest):
+    """One test per finding from the v0 security review (F-xx in the names)."""
+
+    def team(self):
+        f = self.claimed()
+        f.ok("POST", "/api/org", {"mode": "team", "name": "Acme", "founder": True})
+        return f, self.member(f)
+
+    # ---- blocker 4 (F-04): private tool names never leak
+
+    def test_f04_two_people_may_each_have_a_private_tool_of_one_name(self):
+        f, m = self.team()
+        body = {"connector": "github", "name": "github", "scope": "private", "workspace": "acme",
+                "resources": ["acme/app"]}
+        reply = f.ok("POST", "/api/tools", body)
+        self.assertEqual(reply["id"], private_connection_id("github", "founder-one"))
+        status, _, err, _ = m.req("POST", "/api/tools", body)  # before the fix: 409 name_taken
+        self.assertEqual(status, 200, err)
+        mid = private_connection_id("github", "mem")
+        self.assertEqual(err["id"], mid)
+        self.assertIsNotNone(self.store.grant("mem", mid))
+        # Each sees their own, under the plain name, and nothing of the other's.
+        for client, person in ((f, "founder-one"), (m, "mem")):
+            tools = client.ok("GET", "/api/tools")["tools"]
+            self.assertEqual([(t["name"], t["id"], t["scope"]) for t in tools],
+                             [("github", private_connection_id("github", person), "private")])
+        # The same name again, for yourself, is taken; the reply only says it's yours.
+        status, _, err, _ = m.req("POST", "/api/tools", body)
+        self.assertEqual((status, err["error"]), (409, "name_taken"))
+        # A shared tool can't take a name shaped like someone's private one.
+        status, _, err, _ = f.req("POST", "/api/tools", {**body, "name": mid, "scope": "shared"})
+        self.assertEqual((status, err["error"]), (400, "bad_name"))
+        # Someone else's private tool can't be reached by its real name either.
+        self.assertEqual(f.req("DELETE", "/api/tools/" + mid)[0], 404)
+        self.assertEqual(f.req("POST", f"/api/tools/{mid}/key", {"value": FAKE_KEY})[0], 404)
+
+    def test_f04_private_tool_use_is_hidden_from_staff_activity(self):
+        f, m = self.team()
+        m.ok("POST", "/api/tools", {"connector": "linear", "name": "secretlin", "scope": "private",
+                                     "workspace": "w", "resources": ["TEAM"]})
+        mid = private_connection_id("secretlin", "mem")
+        self.store.receipt(person="mem", method="tools/call", provider=mid,
+                           operation=mid + "_issue_read", outcome="allowed")
+        mine = [i["command"] for i in m.ok("GET", "/api/activity")["items"]]
+        self.assertIn("secretlin secretlin_issue_read", mine)
+        self.assertFalse(any(mid in c for c in mine))
+        m.ok("DELETE", "/api/tools/" + mid)
+        raw = f.req("GET", "/api/activity?limit=500")[3]
+        self.assertNotIn(b"secretlin", raw)
+        self.assertNotIn(mid.encode(), raw)
+        self.assertNotIn(b"secretlin", f.req("GET", "/api/tools")[3])
+
+    def test_f04_key_by_plain_private_name_goes_to_the_owners_slot(self):
+        f, m = self.team()
+        m.ok("POST", "/api/tools", {"connector": "github", "name": "gh", "scope": "private",
+                                     "workspace": "acme", "resources": ["acme/app"]})
+        mid = private_connection_id("gh", "mem")
+        m.ok("POST", "/api/tools/gh/key", {"value": FAKE_KEY})
+        self.assertEqual(FakeIntake.calls[-1], ("PUT", f"/slots/{mid}", {"value": FAKE_KEY, "owner": "mem"}))
+
+    # ---- blocker 2 (F-02): the limits typed in reach the broker's ceiling
+
+    def test_f02_limits_go_to_intake_and_bare_repos_get_the_owner(self):
+        f, _ = self.team()
+        f.ok("POST", "/api/tools", {"connector": "github", "name": "gh", "scope": "shared",
+                                     "workspace": "acme", "resources": ["app", "acme/docs"]})
+        self.assertEqual(FakeIntake.calls[-1][2]["workspace"], "acme")
+        self.assertEqual(FakeIntake.calls[-1][2]["resources"], ["acme/app", "acme/docs"])
+        grant, _ = self.store.grant("mem", "gh")
+        self.assertEqual(grant.resources, frozenset({"acme/app", "acme/docs"}))
+
+    # ---- blocker 3 (F-03): stopping a person signs them out
+
+    def test_f03_stop_signs_out_and_blocks_sign_in_until_lifted(self):
+        f, m = self.team()
+        self.assertEqual(m.ok("GET", "/api/me")["person"], "mem")
+        f.ok("POST", "/api/people/mem/stop")
+        self.assertEqual(m.req("GET", "/api/me")[0], 401)
+        self.assertEqual(m.req("POST", "/api/tools", {"connector": "github", "name": "x", "scope": "private",
+                                                      "workspace": "a", "resources": ["a/b"]})[0], 401)
+        again = self.client()
+        status, h, err, _ = again.req("POST", "/api/login", {"email": "mem@example.test", "password": "fake-password-2"})
+        self.assertEqual((status, err["error"]), (403, "account_stopped"))
+        self.assertNotIn("set-cookie", h)
+        self.assertEqual(f.req("POST", "/api/invites", {"email": "mem@example.test"})[0], 409)
+        # Lifting the stop lets them sign in again.
+        f.ok("POST", "/api/people/mem/lift")
+        again.ok("POST", "/api/login", {"email": "mem@example.test", "password": "fake-password-2"})
+        self.assertEqual(again.ok("GET", "/api/me")["person"], "mem")
+
+    def test_f03_stop_deletes_sessions_and_founder_cannot_stop_self(self):
+        f, m = self.team()
+        db = Path(self.cfg.console_data) / "console.sqlite"
+        import sqlite3
+        def sessions_for(person):
+            with contextlib.closing(sqlite3.connect(db)) as c:
+                return c.execute("SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id"
+                                 " WHERE u.person = ?", (person,)).fetchone()[0]
+        self.assertEqual(sessions_for("mem"), 1)
+        f.ok("POST", "/api/people/mem/stop")
+        self.assertEqual(sessions_for("mem"), 0)
+        status, _, err, _ = f.req("POST", "/api/people/founder-one/stop")
+        self.assertEqual((status, err["error"]), (400, "not_yourself"))
+        self.assertEqual(f.ok("GET", "/api/me")["person"], "founder-one")
+
+    # ---- F-05: guesses are limited
+
+    def test_f05_wrong_passwords_lock_the_email(self):
+        self.claimed()
+        c = self.client()
+        for _ in range(5):
+            self.assertEqual(c.req("POST", "/api/login", {"email": "founder.one@example.test", "password": "wrong-pass"})[0], 401)
+        status, h, err, _ = c.req("POST", "/api/login", {"email": "founder.one@example.test", "password": "fake-password-1"})
+        self.assertEqual((status, err["error"]), (429, "too_many_tries"))
+        self.assertNotIn("set-cookie", h)
+
+    def test_f05_wrong_guesses_lock_the_address_across_emails(self):
+        self.claimed()
+        c = self.client()
+        for i in range(20):
+            self.assertEqual(c.req("POST", "/api/login", {"email": f"x{i % 5}@example.test", "password": "wrong-pass"})[0], 401)
+        self.assertEqual(c.req("POST", "/api/login", {"email": "founder.one@example.test", "password": "fake-password-1"})[0], 429)
+        self.assertEqual(c.req("POST", "/api/invites/accept", {"token": "x", "name": "X", "password": "fake-password-3"})[0], 429)
+        self.assertEqual(c.req("POST", "/api/claim", {"token": OWNER_TOKEN, "email": "a@example.test",
+                                                      "name": "A", "password": "fake-password-1"})[0], 429)
+
+    def test_f05_bad_claim_tokens_lock_the_address(self):
+        c = self.client()
+        for _ in range(20):
+            self.assertEqual(c.req("POST", "/api/claim", {"token": "wrong", "email": "a@example.test",
+                                                          "name": "A", "password": "fake-password-1"})[0], 403)
+        self.assertEqual(c.req("POST", "/api/claim", {"token": OWNER_TOKEN, "email": "a@example.test",
+                                                      "name": "A", "password": "fake-password-1"})[0], 429)
+
+    def test_f05_lockout_grows_and_success_clears_the_email(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = [1000.0]
+            db = ConsoleDB(d, clock=lambda: now[0])
+            try:
+                for _ in range(5):
+                    db.guess_failed("k", 5)
+                self.assertEqual(db.guess_locked("k"), 60)
+                now[0] += 61
+                self.assertEqual(db.guess_locked("k"), 0)
+                for _ in range(5):
+                    db.guess_failed("k", 5)
+                self.assertEqual(db.guess_locked("k"), 120)
+                db.guess_clear("k")
+                self.assertEqual(db.guess_locked("k"), 0)
+            finally:
+                db.close()
+
+    # ---- F-06: login CSRF
+
+    def test_f06_cross_site_and_plain_text_posts_are_refused(self):
+        self.claimed()
+        creds = json.dumps({"email": "founder.one@example.test", "password": "fake-password-1"}).encode()
+        for headers, want in (({"content-type": "text/plain"}, 415),
+                              ({"content-type": "application/json", "origin": "https://evil.example"}, 403),
+                              ({"content-type": "application/json", "origin": "null"}, 403),
+                              ({"content-type": "application/json", "sec-fetch-site": "cross-site"}, 403),
+                              ({"content-type": "application/json", "sec-fetch-site": "same-site"}, 403)):
+            c = self.client()
+            status, h, _, _ = c.req("POST", "/api/login", raw=creds, headers=headers)
+            self.assertEqual(status, want, headers)
+            self.assertNotIn("set-cookie", h)
+        c = self.client()
+        status, _, _, _ = c.req("POST", "/api/login", raw=creds,
+                                headers={"content-type": "application/json", "origin": self.cfg.public_origin,
+                                         "sec-fetch-site": "same-origin"})
+        self.assertEqual(status, 200)
+
+    # ---- F-07: MCP tools can be removed
+
+    def test_f07_deleting_an_mcp_tool_disconnects_it_at_the_relay(self):
+        FakeConnectRoutes.calls = []
+        routes = ThreadingHTTPServer(("127.0.0.1", self.cfg.oauth_port), FakeConnectRoutes)
+        routes.daemon_threads = True
+        threading.Thread(target=routes.serve_forever, daemon=True).start()
+        try:
+            f, m = self.team()
+            mid = private_connection_id("notes", "mem")
+            self.store.put_connections("relay", _relay_description(mid, "mem"))
+            from licit.ports import Grant
+            self.store.set_grant("mem", mid, Grant(principal="mem", provider=mid, workspace=mid,
+                                                   resources=frozenset({"all"})))
+            tool = [t for t in m.ok("GET", "/api/tools")["tools"] if t["id"] == mid][0]
+            self.assertEqual((tool["name"], tool["kind"]), ("notes", "mcp"))
+            status, _, err, _ = m.req("POST", "/api/tools/notes/key", {"value": FAKE_KEY})
+            self.assertEqual((status, err["error"]), (409, "no_key"))
+            calls_before = list(FakeIntake.calls)
+            m.ok("DELETE", "/api/tools/notes")
+            self.assertEqual(FakeConnectRoutes.calls,
+                             [("/internal/disconnect", {"person": "mem", "name": mid, "admin": False})])
+            self.assertEqual(FakeIntake.calls, calls_before)  # the broker is not asked
+            self.assertIsNone(self.store.grant("mem", mid))
+        finally:
+            routes.shutdown()
+            routes.server_close()
+
+    # ---- F-11, F-12, F-13 and the rest
+
+    def test_f11_invite_check_by_get_is_gone(self):
+        f, _ = self.team()
+        self.assertEqual(f.req("GET", "/api/invites/check?token=x")[0], 404)
+
+    def test_f12_members_see_no_people_and_no_pending_pairings(self):
+        f, m = self.team()
+        devices.start_pairing(self.store, b"\x02" * 32, "ceo-laptop")
+        self.assertEqual(m.req("GET", "/api/people")[0], 403)
+        self.assertEqual(m.ok("GET", "/api/agents")["pending"], [])
+        self.assertEqual(f.ok("GET", "/api/agents")["pending"][0]["label"], "ceo-laptop")
+
+    def test_f13_proxied_replies_keep_security_headers(self):
+        _, h, _, _ = self.client().req("POST", "/mcp", raw=b"{}", headers={"content-type": "application/json"})
+        self.assertEqual(h.get("x-frame-options"), "DENY")
+        self.assertEqual(h.get("x-content-type-options"), "nosniff")
+        self.assertIn("default-src 'none'", h.get("content-security-policy", ""))
+
+    def test_f13_upstream_security_headers_pass_back(self):
+        from licit.console import proxy
+
+        class Page(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        srv = serve(Page)
+        try:
+            _, back, _ = proxy.forward(f"http://127.0.0.1:{srv.server_address[1]}", "GET", "/oauth/callback",
+                                       {}, b"")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        got = {k.lower(): v for k, v in back}
+        self.assertEqual(got["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'")
+        self.assertEqual(got["referrer-policy"], "no-referrer")
+
+    def test_f10_authorize_url_checks_the_host(self):
+        self.assertTrue(_authorize_url_ok("https://vendor.example/authorize"))
+        self.assertTrue(_authorize_url_ok("http://127.0.0.1:9/x"))
+        for bad in ("http://localhost.evil.test/x", "http://127.0.0.1.evil.test/x",
+                    "https://user:pw@vendor.example/", "javascript:alert(1)", "ftp://x"):
+            self.assertFalse(_authorize_url_ok(bad), bad)
+
+    def test_f02_console_refuses_to_start_when_it_can_read_a_safe_key(self):
+        key = Path(self.tmp.name) / "keys" / "broker.key"
+        key.write_bytes(b"fake")
+        cfg = dataclasses.replace(self.cfg, mode="aws", edge_secret="fake-edge-secret",
+                                  public_origin="https://licit.example.test", broker_key_file=str(key))
+        with self.assertRaises(UnsafeConsole):
+            Console(cfg, static_dir=Path(self.tmp.name) / "static")
+
+    def test_secure_cookie_on_aws_even_with_an_http_origin(self):
+        cfg = dataclasses.replace(self.cfg, mode="aws", edge_secret="fake-edge-secret",
+                                  console_data=str(Path(self.tmp.name) / "console2"))
+        c = Console(cfg, static_dir=Path(self.tmp.name) / "static")
+        try:
+            self.assertTrue(c.secure)
+        finally:
+            c.close()
+
+
+class StaticAppTests(unittest.TestCase):
+    """The dashboard script: no token in a URL, mock mode only on this computer."""
+
+    def test_app_js(self):
+        js = (Path(__file__).resolve().parents[1] / "console" / "static" / "app.js").read_text()
+        self.assertNotIn("/api/invites/check?token", js)
+        self.assertIn("api('POST', '/api/invites/check', { token: token })", js)
+        self.assertIn("LOOPBACK", js)
+        self.assertNotIn("work-github", js)
+
+
 class AwsEdgeTests(ConsoleTest):
     mode = "aws"
 
@@ -412,6 +724,19 @@ class AwsEdgeTests(ConsoleTest):
         resp.read()
         self.assertIn("Secure", resp.getheader("set-cookie"))
         conn.close()
+
+    def test_guesses_count_against_the_address_the_gateway_added(self):
+        edge = {"x-licit-edge": "fake-edge-secret"}
+        Client(self.port, edge).ok("POST", "/api/claim", {"token": OWNER_TOKEN, "email": "f@example.test",
+                                                         "name": "F", "password": "fake-password-1"})
+        for i in range(20):
+            # The caller controls everything before the last entry; changing it doesn't help.
+            c = Client(self.port, {**edge, "x-forwarded-for": f"10.0.0.{i}, 203.0.113.7"})
+            self.assertEqual(c.req("POST", "/api/login", {"email": f"x{i % 5}@example.test", "password": "wrong-pass"})[0], 401)
+        locked = Client(self.port, {**edge, "x-forwarded-for": "10.9.9.9, 203.0.113.7"})
+        self.assertEqual(locked.req("POST", "/api/login", {"email": "f@example.test", "password": "fake-password-1"})[0], 429)
+        other = Client(self.port, {**edge, "x-forwarded-for": "198.51.100.1"})
+        self.assertEqual(other.req("POST", "/api/login", {"email": "f@example.test", "password": "fake-password-1"})[0], 200)
 
 
 if __name__ == "__main__":

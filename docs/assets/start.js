@@ -1,7 +1,7 @@
 'use strict';
 
 // Set to false when the installer is safe to use again.
-var PAUSED = true;
+var PAUSED = false;
 var PAUSED_TEXT = 'Setup is paused while a security problem in the installer is fixed. Please do not install yet.';
 var TEMPLATE_URL = 'https://licit-install.s3.ap-southeast-2.amazonaws.com/licit-template.json';
 var TOKEN_KEY = 'licit-owner-token';

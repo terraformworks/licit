@@ -29,8 +29,18 @@ def _db_path(data_dir: Path) -> Path:
     return data_dir / "front.sqlite"
 
 
-def _json_parent() -> argparse.ArgumentParser:
-    parent = argparse.ArgumentParser(add_help=False)
+def _make_parser_class(out: TextIO, err: TextIO) -> type[argparse.ArgumentParser]:
+    class _BoundArgumentParser(argparse.ArgumentParser):
+        def _print_message(self, message: str, file: TextIO | None = None) -> None:
+            if message:
+                target = out if file is sys.stdout else err
+                target.write(message)
+
+    return _BoundArgumentParser
+
+
+def _json_parent(parser_cls: type[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    parent = parser_cls(add_help=False)
     parent.add_argument(
         "--json",
         dest="as_json",
@@ -41,9 +51,10 @@ def _json_parent() -> argparse.ArgumentParser:
     return parent
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    jp = _json_parent()
-    parser = argparse.ArgumentParser(
+def _build_parser(out: TextIO, err: TextIO) -> argparse.ArgumentParser:
+    parser_cls = _make_parser_class(out, err)
+    jp = _json_parent(parser_cls)
+    parser = parser_cls(
         prog="python -m licit.admin",
         description="Manage Licit front people, callers, grants, and receipts.",
     )
@@ -59,6 +70,23 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="group", required=True)
 
     sub.add_parser("init", parents=[jp], help="Initialize front.sqlite (0600).")
+
+    stop_p = sub.add_parser("stop", parents=[jp], help="Stop all callers immediately.")
+    stop_p.add_argument(
+        "target",
+        nargs="?",
+        default="all",
+        choices=("all",),
+        help="Target to stop (default: all).",
+    )
+    lift_p = sub.add_parser("lift", parents=[jp], help="Lift the global stop.")
+    lift_p.add_argument(
+        "target",
+        nargs="?",
+        default="all",
+        choices=("all",),
+        help="Target to lift (default: all).",
+    )
 
     # person add|stop|lift|list
     person_p = sub.add_parser("person", help="Manage people.")
@@ -150,8 +178,11 @@ def main(
 ) -> int:
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    parser = _build_parser(out, err)
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
     data_dir = Path(args.data)
     as_json = bool(getattr(args, "as_json", False))
 
@@ -170,6 +201,34 @@ def main(
             return 0
 
         with _open_existing(data_dir, clock) as store:
+            if args.group == "stop":
+                store.stop(args.target)
+                _emit(
+                    out,
+                    as_json=as_json,
+                    payload={
+                        "ok": True,
+                        "target": args.target,
+                        "active": False,
+                        "revision": store.revision(),
+                    },
+                    lines=[f"Stopped {args.target}"],
+                )
+                return 0
+            if args.group == "lift":
+                store.lift(args.target)
+                _emit(
+                    out,
+                    as_json=as_json,
+                    payload={
+                        "ok": True,
+                        "target": args.target,
+                        "active": True,
+                        "revision": store.revision(),
+                    },
+                    lines=[f"Lifted {args.target}"],
+                )
+                return 0
             if args.group == "person":
                 if args.action == "add":
                     store.add_person(args.name)
@@ -293,11 +352,14 @@ def main(
 
             if args.group == "grant":
                 if args.action == "set":
+                    workspace = args.workspace.strip()
+                    if not workspace:
+                        raise ValueError("workspace must be non-empty")
                     resources = _parse_resources(args.resources)
                     grant = Grant(
                         principal=args.person,
                         provider=args.connection,
-                        workspace=args.workspace,
+                        workspace=workspace,
                         resources=resources,
                     )
                     version = store.set_grant(args.person, args.connection, grant)
@@ -389,6 +451,8 @@ def main(
                     for r in rows
                 ]
                 lines.append(f"private_receipts\t{summary['private_count']}")
+                if summary.get("refusal_overflow", 0) > 0:
+                    lines.append(f"refusal_overflow\t{summary['refusal_overflow']}")
                 _emit(out, as_json=as_json, payload=summary, lines=lines)
                 return 0
 

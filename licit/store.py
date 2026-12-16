@@ -1,13 +1,14 @@
 """Direct SQLite control store for the Licit front process.
 
-Inferred · Builder C1, 16 Dec 2026 (revised after design review F-01, F-02, F-06, F-10, F-15).
+Inferred · Builder C1, 16 Dec 2026 (revised after design review and v0 review F-03, F-04, F-12).
 
 Implements `core.control.ControlStore` directly over one 0600 SQLite file
 (`front.sqlite`) using `BEGIN IMMEDIATE` transactions for `resolve`, `gates`,
 `grant`, `admit`, `release`, `abort`, `stop`, and `lift`. Gate generations,
-grant versions, pending admissions, device nonces, pairings, cached connections,
-and append-only masked receipts are all persisted in SQLite. One `RateLimiter`
-instance stays alive across requests.
+grant versions, pending admissions, device nonces, pairings (with per-person
+lockout and global ceiling), cached connections, and bounded append-only masked
+receipts (with immutable private-receipt flags) are all persisted in SQLite.
+One `RateLimiter` instance stays alive across requests.
 """
 
 from __future__ import annotations
@@ -44,6 +45,12 @@ from . import ports, signing, wire
 CALLER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$")
 _ENGINE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
 _REF_RE = re.compile(r"^[0-9a-f]{32}$")
+RESERVED_PERSON_NAMES = frozenset({"admin", "unmapped", "all", "control"})
+
+DEFAULT_MAX_REFUSALS_PER_MINUTE = 600
+DEFAULT_MAX_RECEIPT_ROWS = 200_000
+DEFAULT_MAX_GLOBAL_PAIR_FAILURES = 25
+PENDING_OP_RETENTION_S = 3600
 
 LICIT_ALLOWED_REASONS: frozenset[str | None] = (
     ALLOWED_REASONS
@@ -58,6 +65,10 @@ LICIT_ALLOWED_REASONS: frozenset[str | None] = (
         }
     )
 )
+
+
+def valid_person_name(name: Any) -> bool:
+    return ports.valid_person(name) and name not in RESERVED_PERSON_NAMES
 
 
 def valid_caller_name(name: Any) -> bool:
@@ -101,6 +112,8 @@ class LicitStore:
         clock: Callable[[], float] = time.time,
         rate_limit_requests: int = DEFAULT_RATE_LIMIT_REQUESTS,
         rate_limit_window_s: float = DEFAULT_RATE_LIMIT_WINDOW_S,
+        max_refusals_per_minute: int = DEFAULT_MAX_REFUSALS_PER_MINUTE,
+        max_receipt_rows: int = DEFAULT_MAX_RECEIPT_ROWS,
     ) -> None:
         if not isinstance(path, (str, Path)):
             raise TypeError("store path must be a path")
@@ -117,15 +130,32 @@ class LicitStore:
             or rate_limit_window_s <= 0
         ):
             raise ValueError("rate_limit_window_s must be positive")
+        if type(max_refusals_per_minute) is not int or max_refusals_per_minute <= 0:
+            raise ValueError("max_refusals_per_minute must be a positive integer")
+        if type(max_receipt_rows) is not int or max_receipt_rows <= 0:
+            raise ValueError("max_receipt_rows must be a positive integer")
 
         target = Path(raw)
         try:
-            fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            lst = os.lstat(target)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None and stat.S_ISLNK(lst.st_mode):
+            raise ValueError("store path must not be a symlink")
+
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)
         except FileExistsError:
-            st = target.stat()
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError("store path is not a regular file") from None
-            if stat.S_IMODE(st.st_mode) & 0o077:
+            try:
+                lst = os.lstat(target)
+            except OSError as exc:
+                raise ValueError("store path is not accessible") from exc
+            if stat.S_ISLNK(lst.st_mode):
+                raise ValueError("store path must not be a symlink")
+            if not stat.S_ISREG(lst.st_mode):
+                raise ValueError("store path is not a regular file")
+            if stat.S_IMODE(lst.st_mode) & 0o077:
                 raise PermissionError("store file must not be readable by group or others")
         else:
             os.close(fd)
@@ -134,11 +164,20 @@ class LicitStore:
         self._clock = clock
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._max_refusals_per_minute = max_refusals_per_minute
+        self._max_receipt_rows = max_receipt_rows
         self._rate_limiter = RateLimiter(
             max_requests=rate_limit_requests,
             window_seconds=float(rate_limit_window_s),
             clock=clock,
         )
+        # In-memory refusal overflow buffer within the active 60s window (F-04).
+        self._refusal_win_start = 0
+        self._refusal_win_count = 0
+        self._pending_overflow_total = 0
+        self._pending_overflow_by_reason: dict[str, int] = {}
+        # Pending op refs admitted by this store instance (F-09).
+        self._live_pending: set[str] = set()
         # Read-only parsed cache of connections table, keyed by meta.revision.
         self._catalog_rev = -1
         self._catalog_cache: dict[str, StaticCatalogEntry] = {}
@@ -155,7 +194,7 @@ class LicitStore:
             conn.execute("PRAGMA synchronous = FULL")
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("PRAGMA foreign_keys = ON")
-            self._init_schema(conn)
+            self._init_schema(conn, now_ns=self._now_ns())
         except Exception:
             conn.close()
             raise
@@ -173,6 +212,25 @@ class LicitStore:
     def close(self) -> None:
         with self._lock:
             conn = self._conn
+            if conn is not None and (self._live_pending or self._pending_overflow_total > 0):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        for ref in list(self._live_pending):
+                            conn.execute(
+                                "UPDATE pending_ops SET state = 'aborted' WHERE ref = ? AND state = 'pending'",
+                                (ref,),
+                            )
+                        self._flush_refusal_overflow_in_tx(conn)
+                        conn.execute("COMMIT")
+                    except sqlite3.Error:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                except sqlite3.Error:
+                    pass
+            self._live_pending.clear()
             self._conn = None
             if conn is not None:
                 try:
@@ -192,7 +250,97 @@ class LicitStore:
         return max(1, int(self._clock() * 1_000_000_000))
 
     @staticmethod
-    def _init_schema(conn: sqlite3.Connection) -> None:
+    def _migrate_receipts_columns(conn: sqlite3.Connection) -> None:
+        """Add `is_private` and `private_owner` to Round-1 databases and backfill."""
+        cols = {
+            str(r["name"]) for r in conn.execute("PRAGMA table_info(receipts)").fetchall()
+        }
+        added_is_private = False
+        if "is_private" not in cols:
+            conn.execute("ALTER TABLE receipts ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")
+            added_is_private = True
+        if "private_owner" not in cols:
+            conn.execute("ALTER TABLE receipts ADD COLUMN private_owner TEXT")
+
+        if not added_is_private:
+            return
+
+        people = [str(r["name"]) for r in conn.execute("SELECT name FROM people").fetchall()]
+        conn_owners: dict[str, str | None] = {
+            str(r["name"]): (str(r["owner"]) if r["owner"] is not None else None)
+            for r in conn.execute("SELECT name, owner FROM connections").fetchall()
+        }
+        distinct_conns = [
+            str(r["connection"])
+            for r in conn.execute(
+                "SELECT DISTINCT connection FROM receipts WHERE connection IS NOT NULL"
+            ).fetchall()
+        ]
+        for c_name in distinct_conns:
+            if c_name in conn_owners:
+                owner = conn_owners[c_name]
+                if owner is None:
+                    conn.execute(
+                        "UPDATE receipts SET is_private = 0, private_owner = NULL WHERE connection = ?",
+                        (c_name,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE receipts SET is_private = 1, private_owner = ? WHERE connection = ?",
+                        (owner, c_name),
+                    )
+            elif ports.is_private_id(c_name):
+                owner = next((p for p in people if ports.belongs_to(c_name, p)), None)
+                conn.execute(
+                    "UPDATE receipts SET is_private = 1, private_owner = ? WHERE connection = ?",
+                    (owner, c_name),
+                )
+            else:
+                # Undecidable: treat as private to nobody-but-admin-count.
+                conn.execute(
+                    "UPDATE receipts SET is_private = 1, private_owner = NULL WHERE connection = ?",
+                    (c_name,),
+                )
+
+    @staticmethod
+    def _migrate_grants_columns(conn: sqlite3.Connection) -> None:
+        """Add `is_private` and `private_owner` to older `grants` tables and backfill."""
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(grants)").fetchall()}
+        added = False
+        if "is_private" not in cols:
+            conn.execute("ALTER TABLE grants ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")
+            added = True
+        if "private_owner" not in cols:
+            conn.execute("ALTER TABLE grants ADD COLUMN private_owner TEXT")
+            added = True
+        if not added:
+            return
+        for r in conn.execute(
+            "SELECT name, owner FROM connections WHERE owner IS NOT NULL"
+        ).fetchall():
+            conn.execute(
+                "UPDATE grants SET is_private = 1, private_owner = ? WHERE connection = ?",
+                (str(r["owner"]), str(r["name"])),
+            )
+        people = [str(r["name"]) for r in conn.execute("SELECT name FROM people").fetchall()]
+        for r in conn.execute("SELECT DISTINCT connection FROM grants WHERE is_private = 0").fetchall():
+            c_name = str(r["connection"])
+            if ports.is_private_id(c_name):
+                owner = next((p for p in people if ports.belongs_to(c_name, p)), None)
+                conn.execute(
+                    "UPDATE grants SET is_private = 1, private_owner = ? WHERE connection = ?",
+                    (owner, c_name),
+                )
+
+    @staticmethod
+    def _migrate_device_nonces_columns(conn: sqlite3.Connection) -> None:
+        """Add `pool` column to older `device_nonces` tables (F-04)."""
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(device_nonces)").fetchall()}
+        if "pool" not in cols:
+            conn.execute("ALTER TABLE device_nonces ADD COLUMN pool TEXT NOT NULL DEFAULT 'approved'")
+
+    @classmethod
+    def _init_schema(cls, conn: sqlite3.Connection, *, now_ns: int) -> None:
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
@@ -245,6 +393,8 @@ class LicitStore:
                     version INTEGER NOT NULL,
                     active INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
+                    is_private INTEGER NOT NULL DEFAULT 0,
+                    private_owner TEXT,
                     PRIMARY KEY (person, connection),
                     FOREIGN KEY (person) REFERENCES people(name)
                 )
@@ -280,6 +430,15 @@ class LicitStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS private_connection_owners (
+                    name TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    recorded_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS pairings (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id TEXT NOT NULL,
@@ -301,12 +460,17 @@ class LicitStore:
                     device_id TEXT NOT NULL,
                     nonce TEXT NOT NULL,
                     hold_until INTEGER NOT NULL,
+                    pool TEXT NOT NULL DEFAULT 'approved',
                     PRIMARY KEY (device_id, nonce)
                 )
                 """
             )
+            cls._migrate_device_nonces_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_device_nonces_hold_until ON device_nonces(hold_until)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_device_nonces_pool ON device_nonces(pool)"
             )
             conn.execute(
                 """
@@ -320,17 +484,71 @@ class LicitStore:
                     connection TEXT,
                     operation TEXT,
                     outcome TEXT NOT NULL,
-                    reason TEXT
+                    reason TEXT,
+                    is_private INTEGER NOT NULL DEFAULT 0,
+                    private_owner TEXT
                 )
                 """
             )
-            conn.execute("INSERT OR IGNORE INTO gates (name, active, generation) VALUES ('control', 1, 1)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS refusal_overflow (
+                    reason TEXT PRIMARY KEY,
+                    count INTEGER NOT NULL
+                )
+                """
+            )
+            cls._migrate_receipts_columns(conn)
+            cls._migrate_grants_columns(conn)
+            # Backfill private connection tombstones so deleted private names stay private (F-02).
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO private_connection_owners (name, owner, recorded_at)
+                SELECT name, owner, updated_at FROM connections WHERE owner IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO private_connection_owners (name, owner, recorded_at)
+                SELECT connection, COALESCE(private_owner, person), updated_at
+                FROM grants WHERE is_private = 1
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO gates (name, active, generation) VALUES ('control', 1, 1)"
+            )
             for key, val in (
                 ("revision", "1"),
                 ("pair_failures", "0"),
                 ("pair_lockout_until", "0"),
+                ("pair_failures_global", "0"),
+                ("pair_lockout_until_global", "0"),
+                ("pair_global_window_start", "0"),
+                ("refusal_window_start", "0"),
+                ("refusal_window_count", "0"),
+                ("refusal_overflow_total", "0"),
             ):
                 conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (key, val))
+            if conn.execute("SELECT 1 FROM meta WHERE key = 'receipt_row_count'").fetchone() is None:
+                rcpt_cnt = int(conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0])
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('receipt_row_count', ?)",
+                    (str(rcpt_cnt),),
+                )
+            # Sweep expired leftover pending admissions and prune old terminal rows (F-09).
+            cutoff_pending_ns = now_ns - ports.MAX_FRAME_AGE_S * 1_000_000_000
+            conn.execute(
+                """
+                UPDATE pending_ops SET state = 'aborted'
+                WHERE state = 'pending' AND (created_ns < ? OR created_ns > ?)
+                """,
+                (cutoff_pending_ns, now_ns),
+            )
+            cutoff_terminal_ns = now_ns - PENDING_OP_RETENTION_S * 1_000_000_000
+            conn.execute(
+                "DELETE FROM pending_ops WHERE state != 'pending' AND created_ns < ?",
+                (cutoff_terminal_ns,),
+            )
             conn.execute("COMMIT")
         except Exception:
             try:
@@ -344,7 +562,7 @@ class LicitStore:
         with self._lock:
             conn = self._db()
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("BEGIN IMMEDIATE" if commit else "BEGIN")
             except sqlite3.Error as exc:
                 raise Unavailable("Unavailable") from exc
             try:
@@ -376,16 +594,27 @@ class LicitStore:
         )
         return new_rev
 
+    @staticmethod
+    def _meta_int(conn: sqlite3.Connection, key: str, default: int = 0) -> int:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return int(row["value"]) if row is not None else default
+
+    @staticmethod
+    def _set_meta_int(conn: sqlite3.Connection, key: str, value: int) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            (key, str(value)),
+        )
+
     def revision(self) -> int:
         with self._tx(commit=False) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()
-            return int(row["value"]) if row is not None else 0
+            return self._meta_int(conn, "revision", 0)
 
     def reload_if_changed(self) -> bool:
         """No-op hook kept for callers; state is read transactionally from SQLite."""
         return False
 
-    # ------------------------------------------------------------ internal gate helpers
+    # ------------------------------------------------------------ internal gate & owner helpers
 
     @staticmethod
     def _active_gate_gen(conn: sqlite3.Connection, name: str) -> int | None:
@@ -417,14 +646,70 @@ class LicitStore:
         )
 
     @staticmethod
-    def _connection_owner(conn: sqlite3.Connection, connection: str) -> tuple[bool, str | None]:
-        """Return `(exists, owner)` for `connection` in the cached `connections` table."""
+    def _owner_from_private_id(
+        conn: sqlite3.Connection, connection: str, *, hint_person: str | None = None
+    ) -> str | None:
+        if (
+            hint_person is not None
+            and ports.valid_person(hint_person)
+            and ports.belongs_to(connection, hint_person)
+        ):
+            exists = conn.execute(
+                "SELECT 1 FROM people WHERE name = ?", (hint_person,)
+            ).fetchone()
+            if exists is not None:
+                return hint_person
+        for row in conn.execute("SELECT name FROM people").fetchall():
+            name = str(row["name"])
+            if ports.belongs_to(connection, name):
+                return name
+        return None
+
+    @classmethod
+    def _private_owner_of(
+        cls, conn: sqlite3.Connection, connection: str, *, hint_person: str | None = None
+    ) -> tuple[bool, str | None]:
+        """Return `(is_private, owner)` from connections, tombstones, grants, or private-id tags."""
         row = conn.execute(
             "SELECT owner FROM connections WHERE name = ?", (connection,)
         ).fetchone()
-        if row is None:
-            return False, None
-        return True, (str(row["owner"]) if row["owner"] is not None else None)
+        if row is not None and row["owner"] is not None:
+            return True, str(row["owner"])
+        tomb = conn.execute(
+            "SELECT owner FROM private_connection_owners WHERE name = ?", (connection,)
+        ).fetchone()
+        if tomb is not None:
+            return True, str(tomb["owner"])
+        g_priv = conn.execute(
+            "SELECT private_owner, person FROM grants WHERE connection = ? AND is_private = 1 LIMIT 1",
+            (connection,),
+        ).fetchone()
+        if g_priv is not None:
+            owner = (
+                str(g_priv["private_owner"])
+                if g_priv["private_owner"] is not None
+                else str(g_priv["person"])
+            )
+            return True, owner
+        if ports.is_private_id(connection):
+            return True, cls._owner_from_private_id(conn, connection, hint_person=hint_person)
+        return False, None
+
+    def _flush_refusal_overflow_in_tx(self, conn: sqlite3.Connection) -> None:
+        if self._pending_overflow_total <= 0:
+            return
+        total = self._meta_int(conn, "refusal_overflow_total", 0) + self._pending_overflow_total
+        self._set_meta_int(conn, "refusal_overflow_total", total)
+        for rkey, delta in self._pending_overflow_by_reason.items():
+            conn.execute(
+                """
+                INSERT INTO refusal_overflow (reason, count) VALUES (?, ?)
+                ON CONFLICT(reason) DO UPDATE SET count = count + ?
+                """,
+                (rkey, delta, delta),
+            )
+        self._pending_overflow_total = 0
+        self._pending_overflow_by_reason.clear()
 
     def _insert_receipt_in_tx(
         self,
@@ -439,6 +724,8 @@ class LicitStore:
         reason: Any = None,
         ref: Any = None,
     ) -> str:
+        self._flush_refusal_overflow_in_tx(conn)
+
         safe_person = principal if isinstance(principal, str) else "unmapped"
         if safe_person not in ("admin", "unmapped"):
             exists = conn.execute(
@@ -462,43 +749,96 @@ class LicitStore:
             outcome if isinstance(outcome, str) and outcome in ALLOWED_OUTCOMES else "denied"
         )
         safe_reason = reason if (reason is None or reason in LICIT_ALLOWED_REASONS) else None
+        safe_ref = ref if isinstance(ref, str) and _REF_RE.fullmatch(ref) else uuid4().hex
+        now_s = self._now_s()
+
+        # Bound unauthenticated refusal receipts per minute; count overflow in memory/SQLite.
+        if safe_person == "unmapped" and safe_outcome == "denied":
+            win_start = self._meta_int(conn, "refusal_window_start", 0)
+            win_count = self._meta_int(conn, "refusal_window_count", 0)
+            if win_start <= 0 or now_s < win_start or (now_s - win_start) >= 60:
+                win_start = now_s
+                win_count = 0
+            if win_count >= self._max_refusals_per_minute:
+                self._refusal_win_start = win_start
+                self._refusal_win_count = win_count
+                overflow_total = self._meta_int(conn, "refusal_overflow_total", 0) + 1
+                self._set_meta_int(conn, "refusal_overflow_total", overflow_total)
+                reason_key = safe_reason or "unknown"
+                conn.execute(
+                    """
+                    INSERT INTO refusal_overflow (reason, count) VALUES (?, 1)
+                    ON CONFLICT(reason) DO UPDATE SET count = count + 1
+                    """,
+                    (reason_key,),
+                )
+                return safe_ref
+            self._set_meta_int(conn, "refusal_window_start", win_start)
+            self._set_meta_int(conn, "refusal_window_count", win_count + 1)
+            self._refusal_win_start = win_start
+            self._refusal_win_count = win_count + 1
 
         safe_conn: str | None = None
         safe_op: str | None = None
+        is_private = 0
+        private_owner: str | None = None
+
         if isinstance(provider, str) and provider:
             conn_row = conn.execute(
                 "SELECT owner, operations_json FROM connections WHERE name = ?",
                 (provider,),
             ).fetchone()
-            if conn_row is not None:
-                c_owner = str(conn_row["owner"]) if conn_row["owner"] is not None else None
-                if c_owner is not None and c_owner != safe_person:
-                    # F-01: never leak another person's private connection or operation in receipts.
+            hint = safe_person if safe_person not in ("admin", "unmapped") else None
+            is_priv, priv_owner = self._private_owner_of(conn, provider, hint_person=hint)
+            if is_priv:
+                if priv_owner is not None and safe_person == priv_owner:
+                    is_private = 1
+                    private_owner = priv_owner
+                    safe_conn = provider
+                    if isinstance(operation, str) and operation:
+                        if conn_row is not None:
+                            ops = json.loads(conn_row["operations_json"])
+                            if any(op["name"] == operation for op in ops):
+                                safe_op = operation
+                        elif (
+                            operation.startswith(f"{provider}_")
+                            and wire._OPERATION_RE.fullmatch(operation) is not None
+                        ):
+                            safe_op = operation
+                elif safe_person == "admin" and safe_method == "admin":
+                    # Admin grant/revoke on a private connection stays hidden in admin count.
+                    is_private = 1
+                    private_owner = priv_owner
+                    safe_conn = None
+                    safe_op = None
+                else:
+                    # F-01/F-02: never leak another person's private connection or operation in receipts.
                     safe_conn = None
                     safe_op = None
                     if safe_reason == "no_grant":
                         safe_reason = "unknown_operation"
-                else:
-                    safe_conn = provider
-                    if isinstance(operation, str) and operation:
-                        ops = json.loads(conn_row["operations_json"])
-                        if any(op["name"] == operation for op in ops):
-                            safe_op = operation
+            elif conn_row is not None:
+                safe_conn = provider
+                if isinstance(operation, str) and operation:
+                    ops = json.loads(conn_row["operations_json"])
+                    if any(op["name"] == operation for op in ops):
+                        safe_op = operation
             else:
-                # Allow a granted-but-not-yet-described connection name if known in grants.
+                # Shared connection granted before first describe().
                 g_row = conn.execute(
-                    "SELECT 1 FROM grants WHERE connection = ? LIMIT 1", (provider,)
+                    "SELECT 1 FROM grants WHERE connection = ? AND is_private = 0 LIMIT 1",
+                    (provider,),
                 ).fetchone()
                 if g_row is not None:
                     safe_conn = provider
 
-        safe_ref = ref if isinstance(ref, str) and _REF_RE.fullmatch(ref) else uuid4().hex
-        now_s = self._now_s()
         conn.execute(
             """
-            INSERT INTO receipts
-                (time_s, ref, person, caller, method, connection, operation, outcome, reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO receipts (
+                time_s, ref, person, caller, method, connection, operation,
+                outcome, reason, is_private, private_owner
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_s,
@@ -510,8 +850,28 @@ class LicitStore:
                 safe_op,
                 safe_outcome,
                 safe_reason,
+                is_private,
+                private_owner,
             ),
         )
+
+        # Enforce total receipt row cap using tracked meta counter (F-11).
+        rcpt_count = self._meta_int(conn, "receipt_row_count", -1)
+        if rcpt_count < 0:
+            rcpt_count = int(conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0])
+        else:
+            rcpt_count += 1
+        if rcpt_count > self._max_receipt_rows:
+            excess = rcpt_count - self._max_receipt_rows
+            cur = conn.execute(
+                "DELETE FROM receipts WHERE id IN (SELECT id FROM receipts ORDER BY id ASC LIMIT ?)",
+                (excess,),
+            )
+            if cur.rowcount < excess:
+                rcpt_count = int(conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0])
+            else:
+                rcpt_count -= cur.rowcount
+        self._set_meta_int(conn, "receipt_row_count", rcpt_count)
         return safe_ref
 
     # ------------------------------------------------------------ catalog
@@ -522,8 +882,7 @@ class LicitStore:
 
     def _catalog_entries(self) -> dict[str, StaticCatalogEntry]:
         with self._tx(commit=False) as conn:
-            rev_row = conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()
-            rev = int(rev_row["value"]) if rev_row is not None else 0
+            rev = self._meta_int(conn, "revision", 0)
             if rev == self._catalog_rev:
                 return dict(self._catalog_cache)
             rows = conn.execute(
@@ -541,6 +900,8 @@ class LicitStore:
                         effect=False,
                         requires_any=None if req_any is None else frozenset(req_any),
                     )
+                    if op.name in entries:
+                        raise ValueError(f"duplicate catalog operation: {op.name}")
                     entries[op.name] = StaticCatalogEntry(provider=c_name, operation=op)
             self._catalog_cache = entries
             self._catalog_rev = rev
@@ -549,7 +910,7 @@ class LicitStore:
     # ------------------------------------------------------------ people
 
     def add_person(self, name: str) -> None:
-        if not ports.valid_person(name):
+        if not valid_person_name(name):
             raise ValueError("bad person name")
         with self._tx(commit=True) as conn:
             if conn.execute("SELECT 1 FROM people WHERE name = ?", (name,)).fetchone() is not None:
@@ -570,6 +931,24 @@ class LicitStore:
             return (
                 conn.execute("SELECT 1 FROM people WHERE name = ?", (name,)).fetchone() is not None
             )
+
+    def is_person_active(self, person: str) -> bool:
+        """True only for a known person when neither the person nor global control is stopped."""
+        if not valid_person_name(person):
+            return False
+        with self._tx(commit=False) as conn:
+            if self._active_gate_gen(conn, "control") is None:
+                return False
+            row = conn.execute(
+                """
+                SELECT g.active
+                FROM people p
+                JOIN gates g ON g.name = 'principal:' || p.name
+                WHERE p.name = ?
+                """,
+                (person,),
+            ).fetchone()
+            return bool(row is not None and int(row["active"]) == 1)
 
     def list_people(self) -> list[dict[str, Any]]:
         with self._tx(commit=False) as conn:
@@ -602,7 +981,7 @@ class LicitStore:
     ) -> None:
         if not isinstance(caller, ports.Caller):
             raise TypeError("caller must be a ports.Caller")
-        if not ports.valid_person(person):
+        if not valid_person_name(person):
             raise ValueError("bad person name")
         if not valid_caller_name(caller_name):
             raise ValueError("bad caller name")
@@ -690,13 +1069,13 @@ class LicitStore:
             if c_row is not None:
                 person = str(c_row["person"])
                 cname = str(c_row["name"])
+                pub = bytes(c_row["public_key"]) if c_row["public_key"] is not None else None
                 if (
                     self._active_gate_gen(conn, "control") is None
                     or self._active_gate_gen(conn, f"principal:{person}") is None
                     or self._active_gate_gen(conn, f"client:{_scoped_binding(person, cname)}") is None
                 ):
-                    return "stopped", None
-                pub = bytes(c_row["public_key"]) if c_row["public_key"] is not None else None
+                    return "stopped", pub
                 return "active", pub
 
             p_row = conn.execute(
@@ -760,11 +1139,12 @@ class LicitStore:
         hold_until: int,
         now: int,
         max_nonces: int,
+        pool: str = "approved",
     ) -> str | None:
         """Persistently claim `(device_id, nonce)` until the clock is past `hold_until`.
 
         Returns `None` on first claim, `'replayed'` if already claimed, or
-        `'nonce_cache_full'` if at capacity (never evicts live nonces).
+        `'nonce_cache_full'` if at capacity for `pool` (never evicts live nonces).
         """
         if type(hold_until) is not int or hold_until <= 0:
             raise ValueError("hold_until must be a positive integer")
@@ -772,6 +1152,8 @@ class LicitStore:
             raise ValueError("now must be a positive integer")
         if type(max_nonces) is not int or max_nonces <= 0:
             raise ValueError("max_nonces must be a positive integer")
+        if pool not in ("approved", "pending"):
+            raise ValueError("pool must be 'approved' or 'pending'")
 
         with self._tx(commit=True) as conn:
             conn.execute("DELETE FROM device_nonces WHERE hold_until < ?", (now,))
@@ -781,16 +1163,18 @@ class LicitStore:
             ).fetchone()
             if existing is not None:
                 return "replayed"
-            cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM device_nonces").fetchone()
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM device_nonces WHERE pool = ?", (pool,)
+            ).fetchone()
             if int(cnt_row["cnt"]) >= max_nonces:
                 return "nonce_cache_full"
             conn.execute(
-                "INSERT INTO device_nonces (device_id, nonce, hold_until) VALUES (?, ?, ?)",
-                (device_id, nonce, hold_until),
+                "INSERT INTO device_nonces (device_id, nonce, hold_until, pool) VALUES (?, ?, ?, ?)",
+                (device_id, nonce, hold_until, pool),
             )
             return None
 
-    # ------------------------------------------------------------ pairings DB ops (F-15)
+    # ------------------------------------------------------------ pairings DB ops (F-12, F-15)
 
     def list_pending_pairings(self, *, now: int | None = None) -> list[dict[str, Any]]:
         check_now = self._now_s() if now is None else int(now)
@@ -877,30 +1261,63 @@ class LicitStore:
         now: int,
         max_failures: int,
         lockout_s: int,
+        max_global_failures: int = DEFAULT_MAX_GLOBAL_PAIR_FAILURES,
     ) -> tuple[str, str | None]:
-        """Atomically approve a pairing or record a failed attempt."""
+        """Atomically approve a pairing or record a per-person (and global backstop) failure."""
+        p_fail_meta = f"pair_failures:{person}"
+        p_lock_meta = f"pair_lockout_until:{person}"
+        p_win_meta = f"pair_window_start:{person}"
+        p_g_contrib_meta = f"pair_global_contrib:{person}"
+        p_g_win_meta = f"pair_global_contrib_win:{person}"
+
         with self._tx(commit=True) as conn:
-            lock_row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'pair_lockout_until'"
-            ).fetchone()
-            fail_row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'pair_failures'"
-            ).fetchone()
-            lockout_until = int(lock_row["value"]) if lock_row is not None else 0
-            failures = int(fail_row["value"]) if fail_row is not None else 0
+            # 0. Validate person and caller_name BEFORE code lookup or failure accounting (F-05).
+            if conn.execute("SELECT 1 FROM people WHERE name = ?", (person,)).fetchone() is None:
+                return "bad_person", None
+            if (
+                conn.execute(
+                    "SELECT 1 FROM callers WHERE person = ? AND name = ?",
+                    (person, caller_name),
+                ).fetchone()
+                is not None
+            ):
+                return "caller_exists", None
 
-            if now < lockout_until:
+            # 1. Global backstop lockout check.
+            g_lockout = self._meta_int(conn, "pair_lockout_until_global", 0)
+            g_failures = self._meta_int(conn, "pair_failures_global", 0)
+            g_win_start = self._meta_int(conn, "pair_global_window_start", 0)
+            if now < g_lockout:
                 return "locked", None
+            if g_lockout > 0 and now >= g_lockout:
+                g_failures = 0
+                g_win_start = 0
+                self._set_meta_int(conn, "pair_failures_global", 0)
+                self._set_meta_int(conn, "pair_lockout_until_global", 0)
+                self._set_meta_int(conn, "pair_global_window_start", 0)
+            elif g_win_start > 0 and (now < g_win_start or (now - g_win_start) >= lockout_s):
+                g_failures = 0
+                g_win_start = 0
+                self._set_meta_int(conn, "pair_failures_global", 0)
+                self._set_meta_int(conn, "pair_global_window_start", 0)
 
-            if lockout_until > 0 and now >= lockout_until:
-                failures = 0
-                lockout_until = 0
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_failures', '0')"
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_lockout_until', '0')"
-                )
+            # 2. Per-person lockout and window decay check (F-05, F-12).
+            p_lockout = self._meta_int(conn, p_lock_meta, 0)
+            p_failures = self._meta_int(conn, p_fail_meta, 0)
+            p_win_start = self._meta_int(conn, p_win_meta, 0)
+            if now < p_lockout:
+                return "locked", None
+            if p_lockout > 0 and now >= p_lockout:
+                p_failures = 0
+                p_win_start = 0
+                self._set_meta_int(conn, p_fail_meta, 0)
+                self._set_meta_int(conn, p_lock_meta, 0)
+                self._set_meta_int(conn, p_win_meta, 0)
+            elif p_win_start > 0 and (now < p_win_start or (now - p_win_start) >= lockout_s):
+                p_failures = 0
+                p_win_start = 0
+                self._set_meta_int(conn, p_fail_meta, 0)
+                self._set_meta_int(conn, p_win_meta, 0)
 
             conn.execute(
                 "UPDATE pairings SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?",
@@ -919,19 +1336,51 @@ class LicitStore:
                 ).fetchone()
 
             if pairing is None:
-                failures += 1
-                locked_now = failures >= max_failures
-                if locked_now:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_failures', '0')"
-                    )
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_lockout_until', ?)",
-                        (str(now + lockout_s),),
-                    )
+                if p_win_start <= 0 or now < p_win_start or (now - p_win_start) >= lockout_s:
+                    p_win_start = now
+                    p_failures = 1
+                else:
+                    p_failures += 1
+
+                if g_win_start <= 0 or now < g_win_start or (now - g_win_start) >= lockout_s:
+                    g_win_start = now
+                    g_failures = 0
+
+                # Cap each person's contribution toward the global lockout at max_failures per window.
+                p_g_win = self._meta_int(conn, p_g_win_meta, 0)
+                p_g_contrib = self._meta_int(conn, p_g_contrib_meta, 0)
+                if p_g_win != g_win_start:
+                    p_g_win = g_win_start
+                    p_g_contrib = 0
+                if p_g_contrib < max_failures:
+                    p_g_contrib += 1
+                    g_failures += 1
+                self._set_meta_int(conn, p_g_win_meta, p_g_win)
+                self._set_meta_int(conn, p_g_contrib_meta, p_g_contrib)
+
+                global_locked = g_failures >= max_global_failures
+                person_locked = p_failures >= max_failures
+
+                if global_locked:
+                    self._set_meta_int(conn, "pair_failures_global", 0)
+                    self._set_meta_int(conn, "pair_global_window_start", 0)
+                    self._set_meta_int(conn, "pair_lockout_until_global", now + lockout_s)
+                else:
+                    self._set_meta_int(conn, "pair_failures_global", g_failures)
+                    self._set_meta_int(conn, "pair_global_window_start", g_win_start)
+
+                if person_locked:
+                    self._set_meta_int(conn, p_fail_meta, 0)
+                    self._set_meta_int(conn, p_win_meta, 0)
+                    self._set_meta_int(conn, p_lock_meta, now + lockout_s)
+                else:
+                    self._set_meta_int(conn, p_fail_meta, p_failures)
+                    self._set_meta_int(conn, p_win_meta, p_win_start)
+
+                if global_locked or person_locked:
                     self._insert_receipt_in_tx(
                         conn,
-                        principal="admin",
+                        principal="admin" if global_locked else person,
                         binding=None,
                         method="admin",
                         provider=None,
@@ -940,23 +1389,7 @@ class LicitStore:
                         reason="pair_locked",
                     )
                     return "locked", None
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_failures', ?)",
-                    (str(failures),),
-                )
                 return "invalid", None
-
-            # Validate person and caller name before consuming the pairing code.
-            if conn.execute("SELECT 1 FROM people WHERE name = ?", (person,)).fetchone() is None:
-                return "bad_person", None
-            if (
-                conn.execute(
-                    "SELECT 1 FROM callers WHERE person = ? AND name = ?",
-                    (person, caller_name),
-                ).fetchone()
-                is not None
-            ):
-                return "caller_exists", None
 
             device_id = str(pairing["device_id"])
             pub_bytes = bytes(pairing["public_key"])
@@ -980,10 +1413,7 @@ class LicitStore:
                 "INSERT INTO gates (name, active, generation) VALUES (?, 1, 1)",
                 (f"client:{_scoped_binding(person, caller_name)}",),
             )
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_failures', '0')")
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('pair_lockout_until', '0')"
-            )
+            # Do NOT reset p_fail_meta / p_win_meta on a successful approval (F-05).
             self._bump_revision(conn)
             self._insert_receipt_in_tx(
                 conn,
@@ -1000,7 +1430,7 @@ class LicitStore:
     # ------------------------------------------------------------ connections cache (F-10)
 
     def put_connections(self, engine_name: str, description: Mapping[str, Any]) -> None:
-        """Replace cached connections for `engine_name`. Refuses cross-engine name claims (F-10)."""
+        """Replace cached connections for `engine_name`. Refuses collisions and owner changes."""
         if not isinstance(engine_name, str) or _ENGINE_NAME_RE.fullmatch(engine_name) is None:
             raise ValueError("bad engine name")
         if not isinstance(description, Mapping):
@@ -1011,6 +1441,7 @@ class LicitStore:
 
         validated: list[tuple[str, str, str | None, bool, list[dict[str, Any]]]] = []
         seen_names: set[str] = set()
+        seen_ops: set[str] = set()
         for item in raw_conns:
             if not isinstance(item, Mapping):
                 raise TypeError("each connection must be a mapping")
@@ -1026,13 +1457,18 @@ class LicitStore:
             seen_names.add(c_name)
             if not isinstance(c_connector, str) or not c_connector.strip():
                 raise ValueError("bad connector name")
-            if c_owner is not None and not ports.valid_person(c_owner):
+            if c_owner is not None and not valid_person_name(c_owner):
                 raise ValueError("bad connection owner")
+            if ports.is_private_id(c_name) and (
+                c_owner is None or not ports.belongs_to(c_name, c_owner)
+            ):
+                raise ValueError(f"private connection {c_name!r} owner mismatch")
             if type(c_slot_set) is not bool:
                 raise TypeError("slot_set must be a bool")
             if not isinstance(c_ops, list):
                 raise TypeError("operations must be a list")
 
+            op_prefix = f"{c_name}_"
             ops_clean: list[dict[str, Any]] = []
             for op in c_ops:
                 if not isinstance(op, Mapping):
@@ -1043,8 +1479,13 @@ class LicitStore:
                 op_req = op.get("requires_any")
                 if op.get("effect"):
                     raise ValueError(f"effect operations are forbidden: {op_name!r}")
-                if not isinstance(op_name, str) or not op_name.strip():
+                if not isinstance(op_name, str) or wire._OPERATION_RE.fullmatch(op_name) is None:
                     raise ValueError("bad operation name")
+                if not op_name.startswith(op_prefix):
+                    raise ValueError(f"operation {op_name!r} must start with {op_prefix!r}")
+                if op_name in seen_ops:
+                    raise ValueError(f"duplicate operation name: {op_name}")
+                seen_ops.add(op_name)
                 if not isinstance(op_desc, str):
                     raise TypeError("bad operation description")
                 if not isinstance(op_schema, dict):
@@ -1068,18 +1509,66 @@ class LicitStore:
             validated.append((c_name, c_connector, c_owner, c_slot_set, ops_clean))
 
         with self._tx(commit=True) as conn:
-            other_names = {
-                str(r["name"])
+            other_names: set[str] = set()
+            other_ops: set[str] = set()
+            for r in conn.execute(
+                "SELECT name, operations_json FROM connections WHERE engine != ?", (engine_name,)
+            ).fetchall():
+                other_names.add(str(r["name"]))
+                for op_dict in json.loads(r["operations_json"]):
+                    other_ops.add(str(op_dict["name"]))
+
+            same_engine_owners: dict[str, str | None] = {
+                str(r["name"]): (str(r["owner"]) if r["owner"] is not None else None)
                 for r in conn.execute(
-                    "SELECT name FROM connections WHERE engine != ?", (engine_name,)
+                    "SELECT name, owner FROM connections WHERE engine = ?", (engine_name,)
                 ).fetchall()
             }
-            for c_name, _, _, _, _ in validated:
+
+            for c_name, _, c_owner, _, ops_clean in validated:
                 if c_name in other_names:
                     raise ValueError(
                         f"connection {c_name!r} already registered by another engine"
                     )
+                for op_dict in ops_clean:
+                    if op_dict["name"] in other_ops:
+                        raise ValueError(
+                            f"operation {op_dict['name']!r} already registered by another engine"
+                        )
+                if c_name in same_engine_owners and same_engine_owners[c_name] != c_owner:
+                    raise ValueError(f"connection {c_name!r} owner cannot change")
+                tomb = conn.execute(
+                    "SELECT owner FROM private_connection_owners WHERE name = ?", (c_name,)
+                ).fetchone()
+                if tomb is not None and str(tomb["owner"]) != c_owner:
+                    raise ValueError(f"connection {c_name!r} owner cannot change")
+                g_rows = conn.execute(
+                    "SELECT person, is_private, private_owner FROM grants WHERE connection = ?",
+                    (c_name,),
+                ).fetchall()
+                for gr in g_rows:
+                    if int(gr["is_private"]) == 1:
+                        g_owner = (
+                            str(gr["private_owner"])
+                            if gr["private_owner"] is not None
+                            else str(gr["person"])
+                        )
+                        if c_owner != g_owner:
+                            raise ValueError(f"connection {c_name!r} owner cannot change")
+                    elif c_owner is not None and str(gr["person"]) != c_owner:
+                        raise ValueError(f"connection {c_name!r} owner conflicts with existing grant")
+
             now = self._now_s()
+            # Preserve private ownership tombstones for any existing connections before replacement (F-02).
+            for old_name, old_owner in same_engine_owners.items():
+                if old_owner is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO private_connection_owners (name, owner, recorded_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (old_name, old_owner, now),
+                    )
             conn.execute("DELETE FROM connections WHERE engine = ?", (engine_name,))
             for c_name, c_connector, c_owner, c_slot_set, ops_clean in validated:
                 conn.execute(
@@ -1098,6 +1587,21 @@ class LicitStore:
                         now,
                     ),
                 )
+                if c_owner is not None:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO private_connection_owners (name, owner, recorded_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (c_name, c_owner, now),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE grants SET is_private = 1, private_owner = ?
+                        WHERE connection = ? AND person = ?
+                        """,
+                        (c_owner, c_name, c_owner),
+                    )
             self._bump_revision(conn)
 
     def engine_for_connection(self, connection: str) -> str | None:
@@ -1124,7 +1628,7 @@ class LicitStore:
 
     def connections_visible_to(self, person: str) -> list[dict[str, Any]]:
         """Return shared connections plus `person`'s own private connections."""
-        if not ports.valid_person(person):
+        if not valid_person_name(person):
             raise ValueError("bad person name")
         with self._tx(commit=False) as conn:
             rows = conn.execute(
@@ -1136,31 +1640,41 @@ class LicitStore:
                 """,
                 (person,),
             ).fetchall()
-            return [self._public_connection_view(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                is_priv, priv_owner = self._private_owner_of(conn, str(r["name"]), hint_person=person)
+                if is_priv and priv_owner != person:
+                    continue
+                out.append(self._public_connection_view(r))
+            return out
 
     def admin_connections_summary(self) -> dict[str, Any]:
         """Return shared connections and only a count of private connections."""
         with self._tx(commit=False) as conn:
-            shared_rows = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT name, engine, connector, owner, slot_set, operations_json
                 FROM connections
-                WHERE owner IS NULL
                 ORDER BY name
                 """
             ).fetchall()
-            priv_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM connections WHERE owner IS NOT NULL"
-            ).fetchone()
+            shared: list[dict[str, Any]] = []
+            priv_count = 0
+            for r in rows:
+                is_priv, _ = self._private_owner_of(conn, str(r["name"]))
+                if is_priv:
+                    priv_count += 1
+                else:
+                    shared.append(self._public_connection_view(r))
             return {
-                "connections": [self._public_connection_view(r) for r in shared_rows],
-                "private_count": int(priv_row["cnt"]),
+                "connections": shared,
+                "private_count": priv_count,
             }
 
     # ------------------------------------------------------------ grants
 
     def set_grant(self, person: str, connection: str, grant: Grant) -> int:
-        if not ports.valid_person(person):
+        if not valid_person_name(person):
             raise ValueError("bad person name")
         if not ports.valid_connection_name(connection):
             raise ValueError("bad connection name")
@@ -1172,8 +1686,8 @@ class LicitStore:
         with self._tx(commit=True) as conn:
             if conn.execute("SELECT 1 FROM people WHERE name = ?", (person,)).fetchone() is None:
                 raise ValueError(f"unknown person: {person}")
-            _, owner = self._connection_owner(conn, connection)
-            if owner is not None and owner != person:
+            is_priv, owner = self._private_owner_of(conn, connection, hint_person=person)
+            if is_priv and owner != person:
                 raise Denied()
 
             existing = conn.execute(
@@ -1181,11 +1695,12 @@ class LicitStore:
                 (person, connection),
             ).fetchone()
             next_ver = (int(existing["version"]) if existing is not None else 0) + 1
+            now_s = self._now_s()
             conn.execute(
                 """
                 INSERT OR REPLACE INTO grants
-                    (person, connection, workspace, resources_json, version, active, updated_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                    (person, connection, workspace, resources_json, version, active, updated_at, is_private, private_owner)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     person,
@@ -1193,9 +1708,19 @@ class LicitStore:
                     grant.workspace,
                     json.dumps(sorted(grant.resources), separators=(",", ":")),
                     next_ver,
-                    self._now_s(),
+                    now_s,
+                    1 if is_priv else 0,
+                    owner if is_priv else None,
                 ),
             )
+            if is_priv and owner is not None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO private_connection_owners (name, owner, recorded_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (connection, owner, now_s),
+                )
             self._bump_revision(conn)
             self._insert_receipt_in_tx(
                 conn,
@@ -1210,7 +1735,7 @@ class LicitStore:
             return next_ver
 
     def revoke_grant(self, person: str, connection: str) -> None:
-        if not ports.valid_person(person):
+        if not valid_person_name(person):
             raise ValueError("bad person name")
         if not ports.valid_connection_name(connection):
             raise ValueError("bad connection name")
@@ -1229,12 +1754,14 @@ class LicitStore:
                     (self._now_s(), person, connection),
                 )
                 self._bump_revision(conn)
+            # F-02: only pass connection to receipt if (person, connection) existed in grants
+            # so revoking another person's private connection cannot leak via private_count.
             self._insert_receipt_in_tx(
                 conn,
                 principal="admin",
                 binding=None,
                 method="admin",
-                provider=connection,
+                provider=connection if existing is not None else None,
                 operation=None,
                 outcome="allowed",
                 reason="grant_revoked",
@@ -1243,25 +1770,17 @@ class LicitStore:
     # ------------------------------------------------------------ ControlStore protocol (F-02)
 
     def resolve(self, identity: Any) -> tuple[str, str] | None:
-        """Resolve a verified `ports.Caller` to `(person, caller_name)` if active."""
+        """Resolve a verified `ports.Caller` to `(person, caller_name)` (gates enforce stops)."""
         if not isinstance(identity, ports.Caller):
             return None
         with self._tx(commit=False) as conn:
-            if self._active_gate_gen(conn, "control") is None:
-                return None
             row = conn.execute(
                 "SELECT person, name FROM callers WHERE kind = ? AND key = ?",
                 (identity.kind, identity.key),
             ).fetchone()
             if row is None:
                 return None
-            person = str(row["person"])
-            cname = str(row["name"])
-            if self._active_gate_gen(conn, f"principal:{person}") is None:
-                return None
-            if self._active_gate_gen(conn, f"client:{_scoped_binding(person, cname)}") is None:
-                return None
-            return person, cname
+            return str(row["person"]), str(row["name"])
 
     def gates(self, principal: str, binding: str) -> GateSnapshot:
         with self._tx(commit=False) as conn:
@@ -1269,8 +1788,8 @@ class LicitStore:
 
     def grant(self, principal: str, provider: str) -> tuple[Grant, int] | None:
         with self._tx(commit=False) as conn:
-            _, owner = self._connection_owner(conn, provider)
-            if owner is not None and owner != principal:
+            is_priv, owner = self._private_owner_of(conn, provider, hint_person=principal)
+            if is_priv and owner != principal:
                 return None
             row = conn.execute(
                 """
@@ -1295,8 +1814,8 @@ class LicitStore:
             current = self._read_active_gates(conn, gen.principal, gen.binding)
             if current.digest() != gen.digest():
                 raise Denied()
-            _, owner = self._connection_owner(conn, op.provider)
-            if owner is not None and owner != gen.principal:
+            is_priv, owner = self._private_owner_of(conn, op.provider, hint_person=gen.principal)
+            if is_priv and owner != gen.principal:
                 raise Denied()
             g_row = conn.execute(
                 """
@@ -1314,6 +1833,13 @@ class LicitStore:
             if gen.operation is not None and gen.operation != op.operation:
                 raise Denied()
 
+            now_ns = self._now_ns()
+            cutoff_terminal_ns = now_ns - PENDING_OP_RETENTION_S * 1_000_000_000
+            conn.execute(
+                "DELETE FROM pending_ops WHERE state != 'pending' AND created_ns < ?",
+                (cutoff_terminal_ns,),
+            )
+
             ref = uuid4().hex
             conn.execute(
                 """
@@ -1329,15 +1855,18 @@ class LicitStore:
                     op.operation,
                     op.grant_version,
                     current.digest(),
-                    self._now_ns(),
+                    now_ns,
                 ),
             )
+            self._live_pending.add(ref)
             return ref
 
     def release(self, ref: str, gen: GateSnapshot) -> None:
-        """Atomically recheck gates, grant version, and pending state before release (P-14/P-24)."""
+        """Atomically recheck gates, grant version, age, and pending state before release."""
         denied = False
         with self._tx(commit=True) as conn:
+            owns_ref = ref in self._live_pending
+            self._live_pending.discard(ref)
             row = conn.execute("SELECT * FROM pending_ops WHERE ref = ?", (ref,)).fetchone()
             eff_provider = gen.provider or (str(row["provider"]) if row is not None else None)
             eff_operation = gen.operation or (str(row["operation"]) if row is not None else None)
@@ -1352,8 +1881,15 @@ class LicitStore:
             if deny_reason is None and current is not None and current.digest() != gen.digest():
                 deny_reason = "stopped"
 
+            if deny_reason is None and row is not None:
+                now_ns = self._now_ns()
+                created_ns = int(row["created_ns"])
+                if now_ns < created_ns or (now_ns - created_ns) > ports.MAX_FRAME_AGE_S * 1_000_000_000:
+                    deny_reason = "expired"
+
             if deny_reason is None and (
-                row is None
+                not owns_ref
+                or row is None
                 or row["state"] != "pending"
                 or row["principal"] != gen.principal
                 or current is None
@@ -1372,16 +1908,18 @@ class LicitStore:
                 expected_version = (
                     gen.grant_version if gen.grant_version is not None else int(row["grant_version"])
                 )
-                _, owner = self._connection_owner(conn, str(row["provider"]))
+                row_person = str(row["principal"])
+                row_prov = str(row["provider"])
+                is_priv, owner = self._private_owner_of(conn, row_prov, hint_person=row_person)
                 g_row = conn.execute(
                     """
                     SELECT version FROM grants
                     WHERE person = ? AND connection = ? AND active = 1
                     """,
-                    (str(row["principal"]), str(row["provider"])),
+                    (row_person, row_prov),
                 ).fetchone()
                 if (
-                    (owner is not None and owner != str(row["principal"]))
+                    (is_priv and owner != row_person)
                     or g_row is None
                     or int(g_row["version"]) != expected_version
                 ):
@@ -1426,6 +1964,7 @@ class LicitStore:
 
     def abort(self, ref: str, outcome: str, reason: str) -> None:
         with self._tx(commit=True) as conn:
+            self._live_pending.discard(ref)
             row = conn.execute("SELECT * FROM pending_ops WHERE ref = ?", (ref,)).fetchone()
             conn.execute(
                 "UPDATE pending_ops SET state = 'aborted' WHERE ref = ? AND state = 'pending'",
@@ -1553,22 +2092,53 @@ class LicitStore:
     def lift_caller(self, person: str, caller_name: str) -> None:
         self._set_gate_state(f"client:{person}/{caller_name}", active=True)
 
-    # ------------------------------------------------------------ receipts (F-01)
+    # ------------------------------------------------------------ receipts (F-01, F-04)
 
     def receipt(self, **masked: Any) -> str:
         """Append one content-free masked receipt to SQLite and return its ref."""
+        principal = masked.get("principal", masked.get("person", "unmapped"))
+        outcome = masked.get("outcome", "denied")
+        reason = masked.get("reason")
+        ref = masked.get("ref")
+
+        safe_person = principal if isinstance(principal, str) else "unmapped"
+        safe_outcome = outcome if isinstance(outcome, str) and outcome in ALLOWED_OUTCOMES else "denied"
+        if safe_person == "unmapped" and safe_outcome == "denied":
+            safe_reason = reason if (reason is None or reason in LICIT_ALLOWED_REASONS) else None
+            safe_ref = ref if isinstance(ref, str) and _REF_RE.fullmatch(ref) else uuid4().hex
+            now_s = self._now_s()
+            with self._lock:
+                if (
+                    self._conn is not None
+                    and self._refusal_win_start > 0
+                    and now_s >= self._refusal_win_start
+                    and (now_s - self._refusal_win_start) < 60
+                    and self._refusal_win_count >= self._max_refusals_per_minute
+                ):
+                    self._pending_overflow_total += 1
+                    rkey = safe_reason or "unknown"
+                    self._pending_overflow_by_reason[rkey] = (
+                        self._pending_overflow_by_reason.get(rkey, 0) + 1
+                    )
+                    return safe_ref
+
         with self._tx(commit=True) as conn:
             return self._insert_receipt_in_tx(
                 conn,
-                principal=masked.get("principal", masked.get("person", "unmapped")),
+                principal=principal,
                 binding=masked.get("binding", masked.get("caller")),
                 method=masked.get("method", "other"),
                 provider=masked.get("provider", masked.get("connection")),
                 operation=masked.get("operation"),
-                outcome=masked.get("outcome", "denied"),
-                reason=masked.get("reason"),
-                ref=masked.get("ref"),
+                outcome=outcome,
+                reason=reason,
+                ref=ref,
             )
+
+    def refusal_overflow_count(self) -> int:
+        """Return the cumulative count of refusal receipts dropped by the per-minute cap."""
+        with self._tx(commit=False) as conn:
+            return self._meta_int(conn, "refusal_overflow_total", 0) + self._pending_overflow_total
 
     @staticmethod
     def _receipt_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
@@ -1591,7 +2161,11 @@ class LicitStore:
         last: int | None = None,
         person: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read masked receipts (chronological order among the last N)."""
+        """Read masked receipts (chronological order among the last N).
+
+        Private receipts are shown only when `person` matches their recorded
+        `private_owner`; calling without `person` returns non-private rows only.
+        """
         if last is not None and (type(last) is not int or last < 1):
             raise Invalid()
         if person is not None and not ports.valid_person(person):
@@ -1599,10 +2173,11 @@ class LicitStore:
 
         with self._tx(commit=False) as conn:
             params: list[Any] = []
-            where = ""
             if person is not None:
-                where = "WHERE person = ?"
-                params.append(person)
+                where = "WHERE person = ? AND (is_private = 0 OR private_owner = ?)"
+                params.extend((person, person))
+            else:
+                where = "WHERE is_private = 0"
             if last is not None:
                 sql = f"""
                     SELECT id, time_s, ref, person, caller, method, connection, operation, outcome, reason
@@ -1621,32 +2196,10 @@ class LicitStore:
                     ORDER BY id ASC
                 """
                 rows = conn.execute(sql, params).fetchall()
-
-            private_owners = {
-                str(r["name"]): str(r["owner"])
-                for r in conn.execute(
-                    "SELECT name, owner FROM connections WHERE owner IS NOT NULL"
-                ).fetchall()
-            }
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                d = self._receipt_row_to_dict(r)
-                c_name = d["connection"]
-                if (
-                    person is not None
-                    and c_name is not None
-                    and c_name in private_owners
-                    and private_owners[c_name] != person
-                ):
-                    d["connection"] = None
-                    d["operation"] = None
-                    if d["reason"] == "no_grant":
-                        d["reason"] = "unknown_operation"
-                out.append(d)
-            return out
+            return [self._receipt_row_to_dict(r) for r in rows]
 
     def admin_receipts_summary(self, *, last: int = 20) -> dict[str, Any]:
-        """Return non-private receipts plus only a count of private-connection receipts (F-01)."""
+        """Return non-private receipts plus counts of private receipts and refusal overflow."""
         if type(last) is not int or last < 1:
             raise Invalid()
         with self._tx(commit=False) as conn:
@@ -1654,12 +2207,11 @@ class LicitStore:
                 reversed(
                     conn.execute(
                         """
-                        SELECT r.id, r.time_s, r.ref, r.person, r.caller, r.method,
-                               r.connection, r.operation, r.outcome, r.reason
-                        FROM receipts r
-                        LEFT JOIN connections c ON c.name = r.connection
-                        WHERE c.owner IS NULL
-                        ORDER BY r.id DESC
+                        SELECT id, time_s, ref, person, caller, method,
+                               connection, operation, outcome, reason
+                        FROM receipts
+                        WHERE is_private = 0
+                        ORDER BY id DESC
                         LIMIT ?
                         """,
                         (last,),
@@ -1667,14 +2219,13 @@ class LicitStore:
                 )
             )
             priv_row = conn.execute(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM receipts r
-                JOIN connections c ON c.name = r.connection
-                WHERE c.owner IS NOT NULL
-                """
+                "SELECT COUNT(*) AS cnt FROM receipts WHERE is_private = 1"
             ).fetchone()
+            overflow = (
+                self._meta_int(conn, "refusal_overflow_total", 0) + self._pending_overflow_total
+            )
             return {
                 "receipts": [self._receipt_row_to_dict(r) for r in rows],
                 "private_count": int(priv_row["cnt"]),
+                "refusal_overflow": overflow,
             }
