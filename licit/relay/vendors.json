@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "updated": "2026-12-16",
+  "vendors": [
+    {
+      "name": "linear",
+      "domain": "linear.app",
+      "mcp_url": "https://mcp.linear.app/mcp"
+    },
+    {
+      "name": "notion",
+      "domain": "notion.com",
+      "mcp_url": "https://mcp.notion.com/mcp"
+    }
+  ]
+}

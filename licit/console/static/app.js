@@ -1,0 +1,583 @@
+'use strict';
+(function () {
+  var MOCK = new URLSearchParams(location.search).get('mock') === '1';
+  var S = { me: null, csrf: null, pending: { '/claim': null, '/join': null }, panelOpen: false };
+  var uid = 0;
+
+  // ---------- small DOM helpers (text only, never innerHTML) ----------
+  function el(tag, attrs) {
+    var n = document.createElement(tag);
+    attrs = attrs || {};
+    Object.keys(attrs).forEach(function (k) {
+      if (k === 'text') n.textContent = attrs[k];
+      else if (k === 'class') n.className = attrs[k];
+      else if (attrs[k] === true) n.setAttribute(k, '');
+      else if (attrs[k] !== false && attrs[k] != null) n.setAttribute(k, attrs[k]);
+    });
+    for (var i = 2; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c == null || c === false) continue;
+      n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+    return n;
+  }
+  function field(label, attrs, hint) {
+    var id = 'f' + (++uid);
+    attrs = Object.assign({ id: id }, attrs || {});
+    var input = el('input', attrs);
+    var lab = el('label', { for: id }, label, hint ? el('span', { class: 'hint', text: ' ' + hint }) : null);
+    return { wrap: el('div', {}, lab, input), input: input };
+  }
+  function msgBox() { return el('p', { class: 'msg', role: 'alert' }); }
+  function fail(box, e) { box.className = 'msg err'; box.textContent = (e && e.message) || 'Something went wrong. Try again.'; }
+  function note(box, text) { box.className = 'msg ok'; box.textContent = text; }
+  function clear(box) { box.className = 'msg'; box.textContent = ''; }
+  function tag(text, kind) { return el('span', { class: 'tag' + (kind ? ' ' + kind : ''), text: text }); }
+  function busy(btn, on) { btn.disabled = on; }
+  function show() {
+    var app = document.getElementById('app');
+    app.replaceChildren.apply(app, arguments);
+  }
+  function copyBtn(getText) {
+    var b = el('button', { type: 'button', class: 'small', text: 'Copy' });
+    b.addEventListener('click', function () {
+      var t = getText();
+      function done() { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(t).then(done, function () { b.textContent = 'Select and copy'; });
+      } else {
+        var ta = el('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) { b.textContent = 'Select and copy'; }
+        document.body.removeChild(ta);
+      }
+    });
+    return b;
+  }
+  function fmtTime(s) {
+    if (!s) return '';
+    var d = new Date(s);
+    return isNaN(d.getTime()) ? String(s) : d.toLocaleString();
+  }
+  function enc(s) { return encodeURIComponent(s); }
+
+  // ---------- api ----------
+  function ApiError(status, code, message) {
+    var e = new Error(message || 'Something went wrong. Try again.');
+    e.status = status; e.code = code; return e;
+  }
+  var NO_CSRF = { '/api/claim': 1, '/api/login': 1, '/api/invites/accept': 1 };
+  function api(method, path, body) {
+    if (MOCK) return mockApi(method, path, body);
+    var headers = {};
+    var opts = { method: method, credentials: 'same-origin', headers: headers };
+    if (body !== undefined) { headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    if ((method === 'POST' || method === 'DELETE') && S.csrf && !NO_CSRF[path]) headers['x-licit-csrf'] = S.csrf;
+    return fetch(path, opts).then(function (r) {
+      return r.text().then(function (t) {
+        var data = {};
+        try { data = t ? JSON.parse(t) : {}; } catch (e) { data = {}; }
+        if (r.ok) return data;
+        if (r.status === 401 && !NO_CSRF[path]) {
+          S.me = null; S.csrf = null;
+          if (location.hash !== '#/signin') location.hash = '#/signin'; else render();
+        }
+        throw ApiError(r.status, data.error, data.message);
+      });
+    }, function () { throw ApiError(0, 'network', 'Could not reach Licit. Check your connection and try again.'); });
+  }
+
+  // ---------- routing ----------
+  function parseHash() {
+    var h = location.hash.replace(/^#/, '') || '/';
+    var i = h.indexOf('?');
+    var path = i < 0 ? h : h.slice(0, i);
+    var q = new URLSearchParams(i < 0 ? '' : h.slice(i + 1));
+    return { path: path, q: q };
+  }
+  function takeToken(r) {
+    var t = r.q.get('token');
+    if (t && (r.path === '/claim' || r.path === '/join')) {
+      S.pending[r.path] = t;
+      history.replaceState(null, '', location.pathname + location.search + '#' + r.path);
+    }
+  }
+  function go(h) { if (location.hash === h) render(); else location.hash = h; }
+
+  function topbar(me) {
+    var bar = document.getElementById('topbar');
+    if (!me) { bar.hidden = true; bar.replaceChildren(); return; }
+    var out = el('button', { type: 'button', class: 'small', text: 'Sign out' });
+    out.addEventListener('click', function () {
+      api('POST', '/api/logout', {}).catch(function () {}).then(function () { S.me = null; S.csrf = null; go('#/signin'); });
+    });
+    bar.hidden = false;
+    bar.replaceChildren(
+      el('span', { class: 'brand', text: 'Licit' }),
+      el('span', { class: 'muted', text: (me.org && me.org.name) || '' }),
+      el('span', { class: 'spacer' }),
+      el('span', { text: me.name || me.email }),
+      out);
+  }
+
+  function render() {
+    var r = parseHash();
+    takeToken(r);
+    api('GET', '/api/state').then(function (st) {
+      if (r.path === '/join') { topbar(null); return screenJoin(); }
+      if (!st.claimed) { topbar(null); return screenClaim(); }
+      if (!st.signed_in) { topbar(null); return screenSignIn(); }
+      return api('GET', '/api/me').then(function (me) {
+        S.me = me; S.csrf = me.csrf; topbar(me);
+        if (!st.org_set && !(me.org && me.org.mode)) return screenChoose();
+        if (r.path === '/invite') return screenInvite();
+        return screenHome(r.path);
+      });
+    }).catch(function (e) {
+      if (e.status === 401) return;
+      show(el('div', { class: 'narrow' }, el('h1', { text: 'Licit' }), el('p', { class: 'msg err', role: 'alert', text: e.message })));
+    });
+  }
+
+  // ---------- first screens ----------
+  function formScreen(title, intro, fields, label, onSubmit) {
+    var err = msgBox();
+    var btn = el('button', { type: 'submit', class: 'primary', text: label });
+    var form = el('form', {});
+    fields.forEach(function (f) { form.appendChild(f.wrap); });
+    form.appendChild(el('p', {}, btn));
+    form.appendChild(err);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); busy(btn, true);
+      Promise.resolve(onSubmit(err)).catch(function (e) { fail(err, e); }).then(function () { busy(btn, false); });
+    });
+    show(el('div', { class: 'narrow' }, el('h1', { text: title }), intro ? el('p', { class: 'muted', text: intro }) : null, form));
+    document.getElementById('app').focus();
+    return form;
+  }
+  function screenClaim() {
+    var token = S.pending['/claim'];
+    if (!token) {
+      show(el('div', { class: 'narrow' }, el('h1', { text: 'Welcome to your Licit.' }),
+        el('p', { text: 'This page needs a one-time link to set up. The setup app opens it for you when it finishes.' }),
+        el('p', { class: 'muted', text: 'Open the link from the setup app, or run the setup again.' })));
+      return;
+    }
+    var name = field('Your name', { type: 'text', autocomplete: 'name', required: true });
+    var email = field('Email', { type: 'email', autocomplete: 'email', required: true });
+    var pw = field('Password', { type: 'password', autocomplete: 'new-password', required: true, minlength: '8' }, '(at least 8 characters)');
+    formScreen('Welcome to your Licit.', 'Set up the owner account. This works once.', [name, email, pw], 'Create account', function () {
+      var body = { token: token, email: email.input.value.trim(), name: name.input.value.trim(), password: pw.input.value };
+      return api('POST', '/api/claim', body).then(function () {
+        pw.input.value = ''; S.pending['/claim'] = null; go('#/');
+      });
+    });
+  }
+  function screenSignIn() {
+    var email = field('Email', { type: 'email', autocomplete: 'username', required: true });
+    var pw = field('Password', { type: 'password', autocomplete: 'current-password', required: true });
+    formScreen('Sign in', null, [email, pw], 'Sign in', function () {
+      var body = { email: email.input.value.trim(), password: pw.input.value };
+      return api('POST', '/api/login', body).then(function () { pw.input.value = ''; go('#/'); });
+    });
+  }
+  function screenJoin() {
+    var token = S.pending['/join'];
+    if (!token) { show(el('div', { class: 'narrow' }, el('h1', { text: 'Join your team' }), el('p', { text: 'This page needs an invite link. Ask your founder to send you one.' }))); return; }
+    api('GET', '/api/invites/check?token=' + enc(token)).then(function (c) {
+      if (!c.valid) { show(el('div', { class: 'narrow' }, el('h1', { text: 'Join your team' }), el('p', { text: 'This invite link is not valid any more. Ask your founder for a new one.' }))); return; }
+      var name = field('Your name', { type: 'text', autocomplete: 'name', required: true });
+      var pw = field('Password', { type: 'password', autocomplete: 'new-password', required: true, minlength: '8' }, '(at least 8 characters)');
+      formScreen('Join ' + (c.org || 'your team'), c.email ? 'You were invited as ' + c.email + '.' : null, [name, pw], 'Join', function () {
+        return api('POST', '/api/invites/accept', { token: token, name: name.input.value.trim(), password: pw.input.value }).then(function () {
+          pw.input.value = ''; S.pending['/join'] = null; go('#/');
+        });
+      });
+    }).catch(function (e) { show(el('div', { class: 'narrow' }, el('h1', { text: 'Join your team' }), el('p', { class: 'msg err', role: 'alert', text: e.message }))); });
+  }
+
+  function screenChoose() {
+    var err = msgBox();
+    var teamForm = el('form', { hidden: true });
+    var tname = field('Team name', { type: 'text', required: true });
+    var yes = el('input', { type: 'radio', name: 'founder', value: 'yes', id: 'fy', required: true });
+    var no = el('input', { type: 'radio', name: 'founder', value: 'no', id: 'fn' });
+    var go1 = el('button', { type: 'submit', class: 'primary', text: 'Continue' });
+    teamForm.appendChild(tname.wrap);
+    teamForm.appendChild(el('fieldset', {}, el('legend', { text: 'Are you the founder?' }),
+      el('div', { class: 'choice' }, el('label', { for: 'fy' }, yes, 'Yes'), el('label', { for: 'fn' }, no, 'No'))));
+    teamForm.appendChild(el('p', {}, go1));
+    function send(body, next, btn) {
+      clear(err); busy(btn, true);
+      api('POST', '/api/org', body).then(function () { go(next); }, function (e) { fail(err, e); busy(btn, false); });
+    }
+    var me = el('button', { type: 'button', text: 'Just me' }, el('span', { class: 'sub', text: 'Your own tools and your own agents.' }));
+    var team = el('button', { type: 'button', text: 'A team' }, el('span', { class: 'sub', text: 'Share tools. Invite teammates.' }));
+    me.addEventListener('click', function () { send({ mode: 'individual', name: null, founder: true }, '#/tools', me); });
+    team.addEventListener('click', function () { teamForm.hidden = false; tname.input.focus(); });
+    teamForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var founder = yes.checked;
+      send({ mode: 'team', name: tname.input.value.trim(), founder: founder }, founder ? '#/invite' : '#/tools', go1);
+    });
+    show(el('div', { class: 'narrow' }, el('h1', { text: 'How will you use Licit?' }),
+      el('div', { class: 'big' }, me, team), teamForm, err));
+    document.getElementById('app').focus();
+  }
+
+  // ---------- invites ----------
+  function inviteBox(onSent) {
+    var results = el('div', {});
+    var err = msgBox();
+    var email = field('Teammate email', { type: 'email', required: true, autocomplete: 'off' });
+    var btn = el('button', { type: 'submit', class: 'primary', text: 'Invite' });
+    var form = el('form', {}, el('div', { class: 'inline' }, el('div', { class: 'grow' }, email.wrap), btn), err);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); busy(btn, true);
+      var addr = email.input.value.trim();
+      api('POST', '/api/invites', { email: addr, name: null }).then(function (r) {
+        email.input.value = '';
+        results.appendChild(inviteCard(addr, r));
+        if (onSent) onSent();
+      }, function (e) { fail(err, e); }).then(function () { busy(btn, false); });
+    });
+    return el('div', {}, form, results);
+  }
+  function inviteCard(addr, r) {
+    var card = el('div', { class: 'card' });
+    if (r.emailed) {
+      card.appendChild(el('div', { class: 'row' }, el('span', { text: addr }), tag('Emailed', 'ok')));
+    } else {
+      var url = r.invite_url;
+      var body = 'You are invited to join our team on Licit. Open this link to set up your account:\n\n' + url;
+      var mail = el('a', { class: 'btn small', href: 'mailto:' + addr + '?subject=' + enc('Join our team on Licit') + '&body=' + enc(body), text: 'Send from my mail app' });
+      card.appendChild(el('div', { class: 'row' }, el('span', { text: addr }), tag('Not emailed', 'warn')));
+      card.appendChild(el('p', { class: 'small muted', text: 'Send this link to ' + addr + '.' }));
+      card.appendChild(el('div', { class: 'step' }, el('div', { class: 'row' }, el('pre', { class: 'cmd', text: url }), copyBtn(function () { return url; }))));
+      card.appendChild(el('p', {}, mail));
+    }
+    return card;
+  }
+  function screenInvite() {
+    var done = el('button', { type: 'button', class: 'primary', text: 'Done' });
+    var skip = el('button', { type: 'button', text: 'Skip for now' });
+    done.addEventListener('click', function () { go('#/tools'); });
+    skip.addEventListener('click', function () { go('#/tools'); });
+    show(el('div', { class: 'narrow' }, el('h1', { text: 'Add teammates' }),
+      el('p', { class: 'muted', text: 'Each teammate gets a link to join. You can do this later on the People page.' }),
+      inviteBox(), el('p', {}, done, ' ', skip)));
+    document.getElementById('app').focus();
+  }
+
+  // ---------- home ----------
+  function isBoss() { return S.me && (S.me.role === 'founder' || S.me.role === 'admin'); }
+  function isTeam() { return S.me && S.me.org && S.me.org.mode === 'team'; }
+  function screenHome(path) {
+    var tabs = [['/tools', 'Tools'], ['/agents', 'Agents'], ['/activity', 'Activity']];
+    if (isTeam()) tabs.push(['/people', 'People']);
+    var cur = tabs.some(function (t) { return t[0] === path; }) ? path : '/tools';
+    var nav = el('nav', { class: 'tabs', 'aria-label': 'Sections' });
+    tabs.forEach(function (t) {
+      var a = el('a', { href: '#' + t[0], text: t[1] });
+      if (t[0] === cur) a.setAttribute('aria-current', 'page');
+      nav.appendChild(a);
+    });
+    var body = el('div', {});
+    show(nav, body);
+    var fn = { '/tools': tabTools, '/agents': tabAgents, '/activity': tabActivity, '/people': tabPeople }[cur];
+    fn(body);
+  }
+  function loadError(body, e) { body.replaceChildren(el('p', { class: 'msg err', role: 'alert', text: e.message })); }
+  function reload() { render(); }
+
+  // ----- Tools -----
+  function tabTools(body) {
+    api('GET', '/api/tools').then(function (d) {
+      var head = el('div', { class: 'row card' }, el('h3', { text: 'Your tools' }));
+      var open = el('button', { type: 'button', class: 'primary', text: 'Connect a tool' });
+      head.appendChild(open);
+      var panel = el('div', {});
+      open.addEventListener('click', function () { S.panelOpen = !S.panelOpen; panel.hidden = !S.panelOpen; if (S.panelOpen) panel.scrollIntoView({ block: 'nearest' }); });
+      panel.hidden = !S.panelOpen;
+      panel.appendChild(connectPanel());
+      body.replaceChildren(head, panel);
+      if (!d.tools.length) body.appendChild(el('p', { class: 'muted', text: 'No tools yet. Connect one to get started.' }));
+      d.tools.forEach(function (t) { body.appendChild(toolCard(t)); });
+    }).catch(function (e) { loadError(body, e); });
+  }
+  function toolCard(t) {
+    var err = msgBox();
+    var tags = el('div', { class: 'tags' },
+      tag(t.kind === 'mcp' ? 'Other tool' : t.connector),
+      tag(t.scope === 'shared' ? 'Shared' : 'Private'),
+      tag(t.key_set ? 'Key set' : 'No key', t.key_set ? 'ok' : 'bad'),
+      tag(t.commands + (t.commands === 1 ? ' command' : ' commands')),
+      t.held > 0 ? tag(t.held + ' held', 'warn') : null);
+    var actions = el('div', {});
+    var keyArea = el('div', {});
+    if (t.kind === 'connector' && !t.key_set) {
+      var add = el('button', { type: 'button', class: 'small', text: 'Add key' });
+      add.addEventListener('click', function () {
+        add.hidden = true;
+        keyArea.replaceChildren(keyForm(t.name, err));
+        keyArea.querySelector('input').focus();
+      });
+      actions.appendChild(add); actions.appendChild(document.createTextNode(' '));
+    }
+    var del = el('button', { type: 'button', class: 'small danger', text: 'Delete' });
+    del.addEventListener('click', function () {
+      if (!window.confirm('Delete ' + t.name + '? Agents will lose access to it.')) return;
+      busy(del, true);
+      api('DELETE', '/api/tools/' + enc(t.name)).then(reload, function (e) { fail(err, e); busy(del, false); });
+    });
+    actions.appendChild(del);
+    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: t.name }), actions), tags, keyArea, err);
+  }
+  function keyForm(name, err) {
+    var key = field('Key', { type: 'password', autocomplete: 'off', required: true });
+    var btn = el('button', { type: 'submit', class: 'primary small', text: 'Save key' });
+    var form = el('form', {}, el('div', { class: 'inline' }, el('div', { class: 'grow' }, key.wrap), btn));
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); busy(btn, true);
+      var v = key.input.value;
+      api('POST', '/api/tools/' + enc(name) + '/key', { value: v }).then(function () { key.input.value = ''; reload(); },
+        function (e) { key.input.value = ''; fail(err, e); busy(btn, false); });
+      v = null;
+    });
+    return form;
+  }
+  function connectPanel() {
+    var wrap = el('div', { class: 'card' }, el('h3', { text: 'Connect a tool' }));
+    var err = msgBox();
+    var kind = el('select', { id: 'kindsel' },
+      el('option', { value: 'github', text: 'GitHub' }), el('option', { value: 'linear', text: 'Linear' }),
+      el('option', { value: 'other', text: 'Another tool by address' }));
+    var name = field('Name', { type: 'text', required: true, placeholder: 'for example: work-github' });
+    var scope = el('select', { id: 'scopesel' }, el('option', { value: 'shared', text: 'Shared with everyone' }), el('option', { value: 'private', text: 'Private to me' }));
+    var ws = field('Workspace', { type: 'text' }, '(the GitHub owner, or your Linear workspace)');
+    var repos = field('Repos', { type: 'text', placeholder: 'repo-one, repo-two' }, '(separate with commas)');
+    var key = field('Key', { type: 'password', autocomplete: 'off' }, '(stays in the safe; never shown again)');
+    var target = field('Vendor name or https address', { type: 'text', placeholder: 'for example: notion or https://mcp.example.com' });
+    var keyed = el('div', {}, ws.wrap, repos.wrap, key.wrap);
+    var other = el('div', { hidden: true }, target.wrap);
+    var btn = el('button', { type: 'submit', class: 'primary', text: 'Connect' });
+    var link = el('p', { class: 'msg' });
+    function sync() {
+      var o = kind.value === 'other';
+      keyed.hidden = o; other.hidden = !o;
+      ws.input.required = !o; target.input.required = o;
+    }
+    kind.addEventListener('change', sync);
+    var form = el('form', {},
+      el('label', { for: 'kindsel', text: 'Which tool?' }), kind, name.wrap,
+      el('label', { for: 'scopesel', text: 'Who can use it?' }), scope,
+      keyed, other, el('p', {}, btn), err, link);
+    sync();
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); link.replaceChildren(); link.className = 'msg'; busy(btn, true);
+      var nm = name.input.value.trim();
+      if (kind.value === 'other') {
+        api('POST', '/api/tools/connect', { target: target.input.value.trim(), name: nm, scope: scope.value }).then(function (r) {
+          var u = r.authorize_url;
+          if (typeof u !== 'string' || u.indexOf('https://') !== 0) throw ApiError(0, 'bad', 'The vendor page address was not valid.');
+          window.open(u, '_blank', 'noopener');
+          note(link, 'Finish connecting on the vendor page that just opened. ');
+          link.appendChild(el('a', { href: u, target: '_blank', rel: 'noopener', text: 'Open it again' }));
+          link.appendChild(document.createTextNode(' · '));
+          var done = el('button', { type: 'button', class: 'small', text: 'I finished' });
+          done.addEventListener('click', reload);
+          link.appendChild(done);
+        }).catch(function (e) {
+          if (e.status === 409 || e.code === 'relay_unavailable') fail(err, { message: 'Connecting other servers is not switched on yet.' });
+          else fail(err, e);
+        }).then(function () { busy(btn, false); });
+        return;
+      }
+      var list = repos.input.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+      var secret = key.input.value;
+      api('POST', '/api/tools', { connector: kind.value, name: nm, scope: scope.value, workspace: ws.input.value.trim(), resources: list }).then(function () {
+        if (!secret) return null;
+        return api('POST', '/api/tools/' + enc(nm) + '/key', { value: secret }).then(null, function () {
+          throw ApiError(0, 'key', 'The tool was added, but its key was not saved. Use Add key on its card.');
+        });
+      }).then(function () { key.input.value = ''; secret = null; S.panelOpen = false; reload(); },
+        function (e) { key.input.value = ''; secret = null; fail(err, e); busy(btn, false); if (e.code === 'key') { S.panelOpen = false; setTimeout(reload, 2500); } });
+    });
+    wrap.appendChild(form);
+    return wrap;
+  }
+
+  // ----- Agents -----
+  function tabAgents(body) {
+    Promise.all([api('GET', '/api/agents'), api('GET', '/api/install')]).then(function (res) {
+      var a = res[0], inst = res[1];
+      var steps = [
+        ['1. Install Licit on the computer where the agent runs.', inst.install_command],
+        ['2. Sign this computer in. You will see a code.', inst.login_command],
+        ['3. Add Licit to Claude Code.', inst.mcp_add_command]];
+      var how = el('div', { class: 'card' }, el('h3', { text: 'Connect an agent' }));
+      steps.forEach(function (s) {
+        how.appendChild(el('div', { class: 'step' }, el('div', { text: s[0] }),
+          el('div', { class: 'row' }, el('pre', { class: 'cmd', text: s[1] || '' }), copyBtn(function () { return s[1] || ''; }))));
+      });
+      body.replaceChildren(how, el('h2', { text: 'Waiting for approval' }), approveBox(a.pending || []), el('h2', { text: 'Your agents' }));
+      if (!a.agents.length) body.appendChild(el('p', { class: 'muted', text: 'No agents yet.' }));
+      a.agents.forEach(function (g) { body.appendChild(agentCard(g)); });
+    }).catch(function (e) { loadError(body, e); });
+  }
+  function approveBox(pending) {
+    var box = el('div', { class: 'card' });
+    if (pending.length) {
+      var ul = el('ul', {});
+      pending.forEach(function (p) { ul.appendChild(el('li', { text: p.label + ' (expires ' + fmtTime(p.expires) + ')' })); });
+      box.appendChild(el('p', { text: 'These agents are waiting:' })); box.appendChild(ul);
+    } else box.appendChild(el('p', { class: 'muted', text: 'Nothing is waiting. Run the sign-in command above, then type the code here.' }));
+    var err = msgBox();
+    var code = field('Code the agent shows', { type: 'text', required: true, autocomplete: 'off', autocapitalize: 'characters' });
+    var nm = field('A name for this agent', { type: 'text', required: true, placeholder: 'for example: laptop' });
+    var btn = el('button', { type: 'submit', class: 'primary', text: 'Approve' });
+    var form = el('form', {}, el('div', { class: 'inline' }, el('div', { class: 'grow' }, code.wrap), el('div', { class: 'grow' }, nm.wrap), btn), err);
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault(); clear(err); busy(btn, true);
+      api('POST', '/api/pairings/approve', { code: code.input.value.trim(), name: nm.input.value.trim() }).then(function () {
+        code.input.value = ''; reload();
+      }, function (e) { fail(err, e); busy(btn, false); });
+    });
+    box.appendChild(form);
+    return box;
+  }
+  function agentCard(g) {
+    var err = msgBox();
+    var active = g.state === 'active';
+    var btn = el('button', { type: 'button', class: 'small' + (active ? ' danger' : ''), text: active ? 'Stop' : 'Resume' });
+    btn.addEventListener('click', function () {
+      busy(btn, true);
+      api('POST', '/api/agents/' + enc(g.person) + '/' + enc(g.name) + '/' + (active ? 'stop' : 'lift'), {}).then(reload, function (e) { fail(err, e); busy(btn, false); });
+    });
+    var sub = (isTeam() ? g.person + ' · ' : '') + 'added ' + fmtTime(g.created) + ' · ' + (g.last_seen ? 'last seen ' + fmtTime(g.last_seen) : 'not seen yet');
+    return el('div', { class: 'card' }, el('div', { class: 'row' }, el('h3', { text: g.name }), el('span', {}, tag(active ? 'Active' : 'Stopped', active ? 'ok' : 'bad'), ' ', btn)),
+      el('p', { class: 'small muted', text: sub }), err);
+  }
+
+  // ----- Activity -----
+  function tabActivity(body) {
+    api('GET', '/api/activity?limit=50').then(function (d) {
+      var refresh = el('button', { type: 'button', text: 'Refresh' });
+      refresh.addEventListener('click', reload);
+      var table = el('table', {}, el('thead', {}, el('tr', {}, ['Time', 'Person', 'Agent', 'Command', 'Outcome'].map(function (h) { return el('th', { scope: 'col', text: h }); }))));
+      var tb = el('tbody', {});
+      d.items.forEach(function (i) {
+        tb.appendChild(el('tr', {}, el('td', { text: fmtTime(i.time) }), el('td', { text: i.person || '' }), el('td', { text: i.agent || '' }), el('td', { text: i.command || '' }), el('td', { text: i.outcome || '' })));
+      });
+      table.appendChild(tb);
+      body.replaceChildren(el('p', {}, refresh), d.items.length ? el('div', { class: 'tablewrap' }, table) : el('p', { class: 'muted', text: 'Nothing has run yet.' }),
+        el('p', { class: 'small muted', text: 'Licit records what was run, never what was read.' }));
+    }).catch(function (e) { loadError(body, e); });
+  }
+
+  // ----- People -----
+  function tabPeople(body) {
+    api('GET', '/api/people').then(function (d) {
+      body.replaceChildren(el('h2', { text: 'People' }));
+      d.people.forEach(function (p) {
+        var err = msgBox();
+        var active = p.state === 'active';
+        var row = el('div', { class: 'row' }, el('h3', { text: p.name || p.email }), el('span', {}, tag(active ? 'Active' : 'Stopped', active ? 'ok' : 'bad')));
+        if (isBoss() && S.me.person !== p.person) {
+          var btn = el('button', { type: 'button', class: 'small' + (active ? ' danger' : ''), text: active ? 'Stop' : 'Resume' });
+          btn.addEventListener('click', function () {
+            busy(btn, true);
+            api('POST', '/api/people/' + enc(p.person) + '/' + (active ? 'stop' : 'lift'), {}).then(reload, function (e) { fail(err, e); busy(btn, false); });
+          });
+          row.lastChild.appendChild(document.createTextNode(' ')); row.lastChild.appendChild(btn);
+        }
+        body.appendChild(el('div', { class: 'card' }, row,
+          el('p', { class: 'small muted', text: p.email + ' · ' + p.role + ' · ' + p.agents + (p.agents === 1 ? ' agent' : ' agents') }), err));
+      });
+      var open = (d.invites || []).filter(function (i) { return !i.accepted; });
+      if (open.length) {
+        body.appendChild(el('h2', { text: 'Invited, not joined yet' }));
+        var ul = el('ul', {});
+        open.forEach(function (i) { ul.appendChild(el('li', { text: i.email + ' (invited ' + fmtTime(i.created) + ')' })); });
+        body.appendChild(ul);
+      }
+      body.appendChild(el('h2', { text: 'Add teammates' }));
+      body.appendChild(inviteBox());
+    }).catch(function (e) { loadError(body, e); });
+  }
+
+  // ---------- mock mode (?mock=1): in-memory sample data, no network ----------
+  var M = null;
+  function mockApi(method, path, body) {
+    if (!M) {
+      var claimed = parseHash().path !== '/claim';
+      var mockIn = new URLSearchParams(location.search).get('in') === '1';
+      M = { claimed: claimed, signed: mockIn, orgSet: mockIn, mode: mockIn ? 'team' : null, orgName: mockIn ? 'Sample team' : null,
+        tools: [
+          { name: 'work-github', kind: 'connector', connector: 'github', scope: 'shared', owner: null, key_set: true, commands: 12, held: 2, granted: true },
+          { name: 'my-linear', kind: 'connector', connector: 'linear', scope: 'private', owner: 'p1', key_set: false, commands: 8, held: 0, granted: true },
+          { name: 'notion', kind: 'mcp', connector: 'notion', scope: 'shared', owner: null, key_set: true, commands: 20, held: 0, granted: true }],
+        agents: [{ person: 'p1', name: 'laptop', state: 'active', created: '2026-12-15T09:00:00Z', last_seen: '2026-12-16T05:00:00Z' },
+          { person: 'p1', name: 'old-box', state: 'stopped', created: '2026-12-10T09:00:00Z', last_seen: null }],
+        pending: [{ label: 'ABCD-1234', created: '2026-12-16T06:00:00Z', expires: '2026-12-16T06:10:00Z' }],
+        people: [{ person: 'p1', email: 'owner@example.test', name: 'Owner', role: 'founder', state: 'active', agents: 2 },
+          { person: 'p2', email: 'sam@example.test', name: 'Sam', role: 'member', state: 'active', agents: 1 }],
+        invites: [{ id: 'i1', email: 'new@example.test', created: '2026-12-16T05:00:00Z', accepted: false }] };
+    }
+    function ok(v) { return new Promise(function (res) { setTimeout(function () { res(v); }, 80); }); }
+    function bad(status, code, msg) { return new Promise(function (_, rej) { setTimeout(function () { rej(ApiError(status, code, msg)); }, 80); }); }
+    var m;
+    if (path === '/api/state') return ok({ claimed: M.claimed, signed_in: M.signed, org_set: M.orgSet });
+    if (path === '/api/claim') { M.claimed = true; M.signed = true; return ok({ ok: true }); }
+    if (path === '/api/login') { if (!body.password) return bad(401, 'bad_login', 'That email or password is not right.'); M.signed = true; return ok({ ok: true }); }
+    if (path === '/api/logout') { M.signed = false; return ok({ ok: true }); }
+    if (!M.signed && path.indexOf('/api/invites') !== 0) return bad(401, 'signed_out', 'Please sign in.');
+    if (path === '/api/me') return ok({ email: 'owner@example.test', name: 'Owner', role: 'founder', person: 'p1', csrf: 'mock-csrf', org: { mode: M.mode, name: M.orgName } });
+    if (path === '/api/org') {
+      if (body.mode === 'team' && !body.founder) return bad(403, 'not_founder', 'Ask your founder for an invite link.');
+      M.orgSet = true; M.mode = body.mode; M.orgName = body.name; return ok({ ok: true });
+    }
+    if (path === '/api/people') return ok({ people: M.people, invites: M.invites });
+    if (path === '/api/invites' && method === 'POST') {
+      var em = /example\.test$/.test(body.email) && body.email.charAt(0) < 'm';
+      return ok({ invite_url: 'https://licit.example.test/#/join?token=mock-token', emailed: em });
+    }
+    if (path.indexOf('/api/invites/check') === 0) return ok({ valid: true, email: 'new@example.test', org: 'Mock Team' });
+    if (path === '/api/invites/accept') { M.signed = true; M.orgSet = true; M.mode = 'team'; M.orgName = 'Mock Team'; return ok({ ok: true }); }
+    if ((m = path.match(/^\/api\/people\/([^/]+)\/(stop|lift)$/))) {
+      M.people.forEach(function (p) { if (p.person === decodeURIComponent(m[1])) p.state = m[2] === 'stop' ? 'stopped' : 'active'; }); return ok({ ok: true });
+    }
+    if (path === '/api/tools' && method === 'GET') return ok({ tools: M.tools, available: [] });
+    if (path === '/api/tools' && method === 'POST') {
+      M.tools.push({ name: body.name, kind: 'connector', connector: body.connector, scope: body.scope, owner: null, key_set: false, commands: 5, held: 0, granted: true }); return ok({ ok: true });
+    }
+    if (path === '/api/tools/connect') {
+      if (/^fail/.test(body.target)) return bad(409, 'relay_unavailable', 'x');
+      return ok({ authorize_url: 'https://vendor.example.test/authorize' });
+    }
+    if ((m = path.match(/^\/api\/tools\/([^/]+)\/key$/))) {
+      M.tools.forEach(function (t) { if (t.name === decodeURIComponent(m[1])) t.key_set = true; }); return ok({ ok: true });
+    }
+    if ((m = path.match(/^\/api\/tools\/([^/]+)$/)) && method === 'DELETE') {
+      M.tools = M.tools.filter(function (t) { return t.name !== decodeURIComponent(m[1]); }); return ok({ ok: true });
+    }
+    if (path === '/api/agents') return ok({ agents: M.agents, pending: M.pending });
+    if (path === '/api/pairings/approve') {
+      if (!body.code) return bad(400, 'bad_code', 'That code was not found.');
+      M.agents.push({ person: 'p1', name: body.name, state: 'active', created: new Date().toISOString(), last_seen: null }); M.pending = []; return ok({ ok: true });
+    }
+    if ((m = path.match(/^\/api\/agents\/([^/]+)\/([^/]+)\/(stop|lift)$/))) {
+      M.agents.forEach(function (g) { if (g.name === decodeURIComponent(m[2])) g.state = m[3] === 'stop' ? 'stopped' : 'active'; }); return ok({ ok: true });
+    }
+    if (path.indexOf('/api/activity') === 0) return ok({ items: [
+      { time: '2026-12-16T05:10:00Z', person: 'Owner', agent: 'laptop', command: 'github issues list', outcome: 'allowed' },
+      { time: '2026-12-16T05:12:00Z', person: 'Owner', agent: 'laptop', command: 'github pr merge', outcome: 'held' }] });
+    if (path === '/api/install') return ok({ origin: 'https://licit.example.test',
+      install_command: 'curl -fsSL https://licit.example.test/install.sh | sh',
+      login_command: 'licit login https://licit.example.test',
+      mcp_add_command: 'claude mcp add licit -- licit mcp' });
+    return bad(404, 'not_found', 'Not found.');
+  }
+
+  window.addEventListener('hashchange', render);
+  render();
+})();

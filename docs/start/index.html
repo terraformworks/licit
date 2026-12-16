@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.amazonaws.com; base-uri 'none'; form-action 'none'">
+<title>Set up Licit</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/start.js" defer></script>
+</head>
+<body>
+<main class="page">
+  <p class="crumb"><a class="link" href="../">Licit</a></p>
+  <h1>Set up Licit</h1>
+
+  <ol class="progress" id="progress" aria-label="Progress">
+    <li data-step="1">What you get</li>
+    <li data-step="2">Region</li>
+    <li data-step="3">Launch</li>
+    <li data-step="4">Open</li>
+  </ol>
+
+  <section class="step" id="step-1" data-step="1" aria-labelledby="h-1">
+    <h2 id="h-1">What you get</h2>
+    <p>This sets up your own Licit in your own AWS account.</p>
+    <p>These are created:</p>
+    <ul>
+      <li>One small server.</li>
+      <li>A secure web address for it.</li>
+      <li>A firewall rule that lets in only the dashboard.</li>
+      <li>A role that lets the server be managed.</li>
+    </ul>
+    <p>About US$20 a month, billed by AWS to you. This is an estimate.</p>
+    <p>You can remove it at any time by deleting the stack named <code>licit</code>.</p>
+    <p class="actions"><button type="button" class="button" id="next-1">Continue</button></p>
+  </section>
+
+  <section class="step" id="step-2" data-step="2" aria-labelledby="h-2" hidden>
+    <h2 id="h-2">Choose a region</h2>
+    <p>Pick the AWS region closest to you.</p>
+    <p>
+      <label for="region">Region</label>
+      <select id="region">
+        <option value="ap-southeast-2" selected>ap-southeast-2 (Sydney)</option>
+        <option value="ap-south-1">ap-south-1 (Mumbai)</option>
+        <option value="ap-southeast-1">ap-southeast-1 (Singapore)</option>
+        <option value="us-east-1">us-east-1 (N. Virginia)</option>
+        <option value="us-west-2">us-west-2 (Oregon)</option>
+        <option value="eu-west-1">eu-west-1 (Ireland)</option>
+        <option value="eu-central-1">eu-central-1 (Frankfurt)</option>
+      </select>
+    </p>
+    <p class="actions">
+      <button type="button" class="button" id="next-2">Continue</button>
+      <button type="button" class="link" id="back-2">Back</button>
+    </p>
+  </section>
+
+  <section class="step" id="step-3" data-step="3" aria-labelledby="h-3" hidden>
+    <h2 id="h-3">Launch on AWS</h2>
+    <p>Here is what will happen:</p>
+    <ol>
+      <li>A new tab opens AWS. Sign in if asked.</li>
+      <li>Tick the box that says AWS may create IAM resources.</li>
+      <li>Press Create stack, then come back to this tab.</li>
+    </ol>
+    <p class="error" id="launch-error" role="alert" hidden></p>
+    <p class="actions">
+      <button type="button" class="button" id="launch" disabled>Launch on AWS</button>
+      <button type="button" class="link" id="back-3">Back</button>
+    </p>
+  </section>
+
+  <section class="step" id="step-4" data-step="4" aria-labelledby="h-4" hidden>
+    <h2 id="h-4">Wait, then open your Licit</h2>
+    <p>AWS takes about three minutes to create the stack. Then the server takes about three more to install itself.</p>
+    <p>When AWS shows CREATE_COMPLETE, open the stack's <strong>Outputs</strong> tab, copy the value named <strong>ConsoleUrl</strong>, and paste it here.</p>
+    <p>
+      <label for="console-url">ConsoleUrl</label>
+      <input type="text" id="console-url" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="https://…execute-api.…amazonaws.com">
+    </p>
+    <p class="error" id="url-error" role="alert" hidden></p>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <p class="actions" id="open-wrap" hidden>
+      <button type="button" class="button big" id="open">Open my Licit</button>
+    </p>
+    <p class="note" id="open-note" hidden>That link works once. It sets your password.</p>
+  </section>
+
+  <p class="startover"><button type="button" class="link" id="start-over">Start over</button></p>
+
+  <aside class="foot">
+    <p>Licit never sees your AWS account. This page runs in your browser and sends nothing to us.</p>
+    <p>Prefer a terminal? <code>git clone https://github.com/terraformworks/licit &amp;&amp; cd licit &amp;&amp; sh licit-install.sh</code></p>
+  </aside>
+</main>
+</body>
+</html>
