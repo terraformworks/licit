@@ -61,6 +61,9 @@ done
 
 say "putting the code in place"
 mkdir -p /opt/licit
+# The services run as other users and must be able to enter this folder. The first real
+# install failed here: the folder was made 0700 and every service died at start.
+chmod 0755 /opt /opt/licit
 if [ "$SRC" = "$APP.new" ]; then
   chmod -R u=rwX,go=rX "$APP.new"
   rm -rf "$APP.old"
@@ -165,5 +168,16 @@ for s in licit-broker licit-relay licit-front licit-console; do
   systemctl restart "$s.service"
 done
 
+say "checking the console answers"
+ok=0
+for try in $(seq 1 30); do
+  if curl -fsS -m 3 -o /dev/null http://127.0.0.1:8080/healthz; then ok=1; break; fi
+  sleep 2
+done
+if [ "$ok" != 1 ]; then
+  say "the console did not answer on 127.0.0.1:8080; service states follow"
+  systemctl --no-pager --lines=5 status licit-broker licit-relay licit-front licit-console || true
+  exit 1
+fi
 date -u +%Y-%m-%dT%H:%M:%SZ >/var/lib/licit/READY
 say "done"

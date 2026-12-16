@@ -416,6 +416,20 @@ class BootstrapTests(unittest.TestCase):
         self.assertLess(s.index("v0config.aws_config("), s.index("licit.serve init"))
         self.assertLess(s.index("licit.serve init"), s.index("systemctl daemon-reload"))
 
+    def test_services_can_enter_the_code_folder(self):
+        # The first real install (16 Dec 2026) died with "CHDIR ... Permission denied":
+        # the user data ran under umask 077, so /opt/licit was 0700.
+        s = (AWS_DIR / "bootstrap.sh").read_text()
+        self.assertIn("chmod 0755 /opt /opt/licit", s)
+        self.assertLess(s.index("chmod 0755 /opt /opt/licit"), s.index("systemctl daemon-reload"))
+        t = json.loads((AWS_DIR / "template.json").read_text())
+        ud = json.dumps(t["Resources"]["Server"]["Properties"]["UserData"])
+        self.assertLess(ud.index("umask 022"), ud.index("mkdir -p /opt/licit/app.new"))
+
+    def test_ready_is_written_only_after_the_console_answers(self):
+        s = (AWS_DIR / "bootstrap.sh").read_text()
+        self.assertLess(s.index("127.0.0.1:8080/healthz"), s.index(">/var/lib/licit/READY"))
+
     def test_config_snippet_builds_a_valid_config(self):
         s = (AWS_DIR / "bootstrap.sh").read_text()
         snippet = s[s.index("<<'PY'\n") + len("<<'PY'\n"):s.index("\nPY\n")]
