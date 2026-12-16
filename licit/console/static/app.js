@@ -418,15 +418,24 @@
   function tabAgents(body) {
     Promise.all([api('GET', '/api/agents'), api('GET', '/api/install')]).then(function (res) {
       var a = res[0], inst = res[1];
+      var rule = 'Use the `licit` command for outside tools. Run `licit tools` to see what you can use, and add `--help` to any command before you use it. Never ask for API keys.';
       var steps = [
         ['1. Install the licit command on the computer where the agent runs. It needs Node 20 or newer.', inst.install_command],
-        ['2. Sign this computer in. You will see a code.', inst.login_command],
-        ['3. Add Licit to Claude Code.', inst.mcp_add_command]];
+        ['2. Sign this computer in. You will see a code. Approve it below.', inst.login_command],
+        ['3. Tell your agent. Paste this line into its instructions (CLAUDE.md, AGENTS.md, Cursor rules, or the system prompt). It works in any agent that can run commands.', rule]];
       var how = el('div', { class: 'card' }, el('h3', { text: 'Connect an agent' }));
-      steps.forEach(function (s) {
-        how.appendChild(el('div', { class: 'step' }, el('div', { text: s[0] }),
-          el('div', { class: 'row' }, el('pre', { class: 'cmd', text: s[1] || '' }), copyBtn(function () { return s[1] || ''; }))));
-      });
+      function cmdRow(label, text) {
+        return el('div', { class: 'step' }, el('div', { text: label }),
+          el('div', { class: 'row' }, el('pre', { class: 'cmd', text: text || '' }), copyBtn(function () { return text || ''; })));
+      }
+      steps.forEach(function (s) { how.appendChild(cmdRow(s[0], s[1])); });
+      var mcpJson = JSON.stringify({ mcpServers: { licit: { command: 'licit', args: ['mcp'] } } }, null, 2);
+      var mcp = el('div', { class: 'card' }, el('h3', { text: 'For apps that only take MCP servers' }),
+        el('p', { class: 'muted', text: 'The same licit command is also an MCP server. Do steps 1 and 2 first, then add it to the app. It gives the app one tool, called licit.' }));
+      mcp.appendChild(cmdRow('Any app with an MCP settings file (Cursor, Claude Desktop, Windsurf and others). Add this server:', mcpJson));
+      mcp.appendChild(cmdRow('Claude Code:', inst.mcp_add_command));
+      mcp.appendChild(cmdRow('Codex:', 'codex mcp add licit -- licit mcp'));
+      how = el('div', {}, how, mcp);
       body.replaceChildren(how, el('h2', { text: 'Waiting for approval' }), approveBox(a.pending || []), el('h2', { text: 'Your agents' }));
       if (!a.agents.length) body.appendChild(el('p', { class: 'muted', text: 'No agents yet.' }));
       a.agents.forEach(function (g) { body.appendChild(agentCard(g)); });
