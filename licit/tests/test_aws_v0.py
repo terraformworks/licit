@@ -269,12 +269,11 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(p["IntegrationMethod"], "ANY")
         self.assertEqual(p["PayloadFormatVersion"], "1.0")
         self.assertEqual(p["TimeoutInMillis"], 29000)
-        # The edge secret, and the caller's real address so the console's sign-in limits
-        # cannot be dodged with a made-up X-Forwarded-For header.
-        self.assertEqual(p["RequestParameters"], {
-            "overwrite:header.x-licit-edge": EDGE_EXPR,
-            "overwrite:header.x-forwarded-for": "$context.identity.sourceIp",
-        })
+        # Only the edge secret. API Gateway refuses any mapping on X-Forwarded-For
+        # ("Operations on header x-forwarded-for are restricted"): a real install failed on it
+        # on 16 Dec 2026. API Gateway appends the caller's address to that header by itself.
+        self.assertEqual(p["RequestParameters"], {"overwrite:header.x-licit-edge": EDGE_EXPR})
+        self.assertNotIn("x-forwarded-for", json.dumps(p["RequestParameters"]).lower())
         routes = list(_of_type(self.t, "AWS::ApiGatewayV2::Route").values())
         self.assertEqual([r["Properties"]["RouteKey"] for r in routes], ["$default"])
         self.assertEqual(routes[0]["Properties"]["Target"], {"Fn::Sub": "integrations/${%s}" % name})
