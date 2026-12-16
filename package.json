@@ -1,5 +1,5 @@
 {
-  "name": "licit-cli",
+  "name": "licit",
   "version": "0.1.0",
   "description": "The licit command line: signs each request with this computer's key and sends it to your Licit gateway.",
   "type": "module",
